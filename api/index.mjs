@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import express from 'express';
 import { createClient } from '@supabase/supabase-js';
 
@@ -19,6 +18,24 @@ const VALID_AREAS = [
   'الساحل الشمالي', 'العين السخنة', 'الشروق', 'العبور',
   'المعادي', 'مدينة نصر', 'هليوبوليس الجديدة', 'مدينتي', 'أخرى'
 ];
+
+const AREA_GROUPS = [
+  ['التجمع الخامس', 'القاهرة الجديدة', 'مستقبل سيتي', 'مدينتي'],
+  ['الشيخ زايد', '6 أكتوبر', 'زايد الجديدة', 'أكتوبر الجديدة'],
+  ['الشروق', 'هليوبوليس الجديدة', 'العبور']
+];
+
+const ACTIVITY_RE = {
+  'تجاري': /(تجاري|محل|محلات|مول|دور\s*أرضي|دور\s*ارضي|صيدلية|كافيه|مطعم|retail|commercial|shop|store|f&b)/i,
+  'إداري': /(إداري|اداري|مكتب|مكاتب|مقر|admin|office)/i,
+  'طبي': /(طبي|عيادة|عيادات|مركز\s*طبي|medical|clinic)/i,
+  'سكني': /(سكني|شقة|شقق|فيلا|فيلات|تاون|توين|دوبلكس|بنتهاوس|استوديو|ستوديو|غرف|كمبوند|كومباوند|residential|apartment|villa|townhouse|twin|duplex|studio)/i,
+  'فندقي': /(فندقي|فندق|شاليه|وحدة\s*فندقية|hotel|serviced|chalet|resort)/i
+};
+
+const IMMEDIATE_RE = /(استلام\s*فوري|تسليم\s*فوري|استلام\s*فورى|تسليم\s*فورى|فوري|فورى|جاهز\s*للاستلام|جاهزة\s*للاستلام|عاين\s*وحدتك|مبني\s*بالفعل|قائم\s*بالفعل|متأجر|مؤجر|عقد\s*إيجار|عقد\s*ايجار|ready\s*to\s*move|immediate|rtm)/i;
+const NEAR_DELIVERY_RE = /(استلام\s*(خلال\s*)?(سنة|عام|6\s*شهور|ست\s*شهور|شهور|2026|2027)|تسليم\s*(سنة|2026|2027))/i;
+const CASH_RE = /(كاش|cash|خصم\s*كاش|كاش\s*ديسكاونت)/i;
 
 const modelCooldownUntil = new Map();
 const deadModels = new Set();
@@ -44,8 +61,7 @@ function cleanMapsQuery(parts) {
     .map(p => cleanBrokerName(p))
     .filter(p => p && p !== 'أخرى' && p !== 'غير محدد' && p !== 'مختلط');
   const unique = [...new Set(cleaned)];
-  if (!unique.length) return null;
-  return `${unique.join(' ')} Egypt`;
+  return unique.length ? `${unique.join(' ')} Egypt` : null;
 }
 
 function buildMapsUrl(query) {
@@ -144,20 +160,6 @@ async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = f
   throw lastErr || new Error('Gemini models are temporarily busy.');
 }
 
-async function getEmbedding(text) {
-  if (!GEMINI_KEY || !text || text.trim().length < 5) return null;
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key=${GEMINI_KEY}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'models/gemini-embedding-001', content: { parts: [{ text }] }, outputDimensionality: 768 })
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    return data?.embedding?.values || null;
-  } catch { return null; }
-}
-
 async function lookupEgyptRealEstate({ groupName = '', developerName = '', projectName = '', sampleText = '' }) {
   const cleanGrp = cleanBrokerName(groupName);
   const cleanDev = cleanBrokerName(developerName);
@@ -197,31 +199,31 @@ async function lookupEgyptRealEstate({ groupName = '', developerName = '', proje
   };
 }
 
-const CLIENT_PITCH_PROMPT = `أنت مستشار عقاري مصري شاطر. اكتب رسالة واتساب قصيرة وشيك بالعربي (عامية مهنية راقية) جاهزة تتبعت للعميل مباشرة من غير أي تعديل، اعتماداً على البيانات المتاحة فقط (ممنوع تأليف أي رقم).
+const CLIENT_PITCH_PROMPT = `أنت مستشار عقاري مصري شاطر. اكتب رسالة واتساب قصيرة وشيك بالعربي (عامية مهنية راقية) جاهزة تتبعت للعميل مباشرة من غير أي تعديل، اعتماداً على العروض المتاحة فقط (ممنوع تأليف أي رقم).
 
 الشكل المطلوب بالظبط:
 سطر ترحيب قصير جداً (مثلاً: أهلاً بحضرتك يا فندم، بناءً على طلبك دي أنسب الفرص المتاحة حالياً:)
 
-بعدين لكل مشروع بلوك نظيف مفصول بسطر فاضي:
-▪️ *اسم المشروع* — اسم المطور
+بعدين لكل مشروع بلوك نظيف مفصول بسطر فاضي (ابدأ بكلمة "مشروع" بالعربي عشان الاتجاه يثبت يمين):
+• مشروع *اسم المشروع* — اسم المطور
 - الموقع: المنطقة (اكتبها بس لو معروفة، ممنوع تكتب "أخرى")
 - النوع والمساحة: ... (لو موجودين)
-- السعر: ... ج.م (لو موجود)
+- السعر: ... ج.م (لو موجود، ولو فيه خصم كاش اذكره)
 - السداد والاستلام: ...
 
 سطر ختامي بسيط يسأله أي مشروع أنسب له عشان نبعتله البروشور واللوكيشن ونرتب معاينة.
 
 قواعد صارمة جداً:
-- ممنوع نهائياً تحط أي روابط (لا روابط Google Maps ولا غيرها) جوه الرسالة عشان متبوظش شكلها على الواتساب.
+- اعرض كل المشاريع المرسلة لك في العروض المتاحة (لا تختصرها لمشروع واحد).
+- ممنوع نهائياً تحط أي روابط (لا روابط Google Maps ولا غيرها) جوه الرسالة.
 - ممنوع تستخدم نجمتين (**) — استخدم نجمة واحدة بس (*الاسم*) عشان تطلع Bold مظبوط على الواتساب.
-- ممنوع تكتب أرقام قبل اسم المشروع الإنجليزي (استخدم ▪️ بس عشان العربي والإنجليزي ميلخبطوش بعض).
-- ممنوع تذكر أسماء شركات بروكريدج أو أرقام سيلز أو أسماء جروبات أو كلمة "أخرى" أو "غير محدد".
-- ممنوع تحط خطوط فاصلة (---).`;
+- ممنوع تذكر أسماء شركات بروكريدج أو أرقام سيلز أو أسماء جروبات أو كلمة "أخرى" أو "غير محدد" أو خطوط فاصلة (---).`;
 
 function sanitizeOfferForDisplay(o, g) {
   const cleanDev = cleanBrokerName(o.developer_name) || cleanBrokerName(g?.default_developer) || o.developer_name || '';
   const cleanProj = cleanBrokerName(o.project_name) || cleanBrokerName(g?.default_project) || o.project_name || 'غير محدد';
   const area = (o.area && o.area !== 'أخرى') ? o.area : (g?.default_area || 'أخرى');
+  const locDetails = o.location_details || (area !== 'أخرى' && g?.default_sub_area ? `${area} — ${g.default_sub_area}` : null);
   const mapsQ = cleanMapsQuery([cleanProj, cleanDev, area]);
   const existingMaps = o.maps_url || g?.maps_url || '';
   const hasDirtyMaps = /b\.?e?lmetr|balmetr|%D8%A3%D8%AE%D8%B1%D9%89/i.test(existingMaps);
@@ -231,10 +233,202 @@ function sanitizeOfferForDisplay(o, g) {
     developer_name: cleanDev,
     project_name: cleanProj,
     area,
+    location_details: locDetails,
+    activity_type: (o.activity_type && o.activity_type !== 'مختلط') ? o.activity_type : (g?.default_activity || o.activity_type || 'مختلط'),
     group_name: o.group_name || g?.group_name || null,
     group_invite_url: g?.group_invite_url || null,
     maps_url: (!existingMaps || hasDirtyMaps) ? buildMapsUrl(mapsQ) : existingMaps
   };
+}
+
+// ---------- Smart Hybrid Matcher (Fixes SQL null-column & mixed-use drops) ----------
+function getSisterAreas(requestedAreas) {
+  const set = new Set();
+  for (const a of requestedAreas || []) {
+    for (const grp of AREA_GROUPS) {
+      if (grp.includes(a)) grp.forEach(x => set.add(x));
+    }
+  }
+  return set;
+}
+
+function smartMatchOffers(offers, filters, rawQuery) {
+  const reqAreas = Array.isArray(filters.areas) ? filters.areas.filter(a => a && a !== 'أخرى') : [];
+  const sisterAreas = getSisterAreas(reqAreas);
+  const reqActivity = (filters.activity || '').trim() || null;
+  const reqUnit = (filters.unit_type || '').trim() || null;
+  const maxPrice = Number(filters.max_total_price) || null;
+  const maxDP = Number(filters.max_down_payment) || null;
+  const minYears = Number(filters.min_installment_years) || null;
+  const maxDelivery = filters.max_delivery_years !== null && filters.max_delivery_years !== undefined && filters.max_delivery_years !== ''
+    ? Number(filters.max_delivery_years)
+    : null;
+  const isCash = Boolean(filters.is_cash) || CASH_RE.test(rawQuery);
+  const keywords = Array.isArray(filters.keywords) ? filters.keywords.filter(Boolean) : [];
+
+  const scored = [];
+
+  for (const o of offers) {
+    const hay = [
+      o.project_name, o.developer_name, o.area, o.location_details,
+      o.activity_type, o.unit_type, o.payment_notes, o.summary_for_search, o.raw_excerpt
+    ].filter(Boolean).join(' ');
+
+    let score = 0;
+    let isClose = false;
+
+    // 1) فلتر المنطقة (مع دعم المناطق المتقاربة مثل زايد/أكتوبر والتجمع/القاهرة الجديدة)
+    if (reqAreas.length > 0) {
+      const exactArea = reqAreas.includes(o.area) || reqAreas.some(a => hay.includes(a));
+      const nearArea = !exactArea && (sisterAreas.has(o.area) || [...sisterAreas].some(a => hay.includes(a)));
+      if (exactArea) score += 30;
+      else if (nearArea) { score += 14; isClose = true; }
+      else continue;
+    }
+
+    // 2) فلتر النشاط ونوع الوحدة (مع دعم المولات المسجلة "مختلط" وفيها محلات/مكاتب/عيادات)
+    if (reqActivity) {
+      const actRe = ACTIVITY_RE[reqActivity];
+      const exactAct = o.activity_type === reqActivity || (reqUnit && o.unit_type === reqUnit);
+      const mixedMatch = !exactAct && (o.activity_type === 'مختلط' || !o.activity_type) && actRe && actRe.test(hay);
+      const unitTextMatch = !exactAct && !mixedMatch && actRe && actRe.test(`${o.unit_type || ''} ${o.payment_notes || ''}`);
+      if (exactAct) score += 30;
+      else if (mixedMatch) score += 22;
+      else if (unitTextMatch) { score += 15; isClose = true; }
+      else continue;
+    } else if (reqUnit) {
+      if (o.unit_type === reqUnit || hay.includes(reqUnit)) score += 25;
+      else continue;
+    }
+
+    if (reqUnit && (o.unit_type === reqUnit || hay.includes(reqUnit))) {
+      score += 12;
+    }
+
+    // 3) فلتر الاستلام (بيفحص عمود delivery_years + النص الأصلي وملاحظات السداد)
+    const hasImmediateText = IMMEDIATE_RE.test(hay);
+    const hasNearText = NEAR_DELIVERY_RE.test(hay);
+    const delivNum = o.delivery_years !== null && o.delivery_years !== undefined && o.delivery_years !== ''
+      ? Number(o.delivery_years)
+      : null;
+
+    if (maxDelivery === 0) {
+      if (delivNum === 0 || hasImmediateText) {
+        score += 32;
+      } else if ((delivNum !== null && delivNum <= 1) || hasNearText) {
+        score += 10;
+        isClose = true;
+      } else if (delivNum !== null && delivNum > 1) {
+        continue;
+      } else {
+        // الاستلام مش مذكور خالص في العرض
+        score -= 8;
+        isClose = true;
+      }
+    } else if (maxDelivery !== null && maxDelivery > 0) {
+      if (delivNum === 0 || hasImmediateText) score += 20;
+      else if (delivNum !== null && delivNum <= maxDelivery) score += 20;
+      else if (delivNum !== null && delivNum <= maxDelivery + 1) { score += 8; isClose = true; }
+      else if (delivNum !== null) continue;
+    }
+
+    // 4) فلتر الميزانية والسعر (مع حساب سعر الكاش لو فيه خصم كاش)
+    const totalPrice = Number(o.total_price_min) || 0;
+    const cashDisc = Number(o.cash_discount_pct) || 0;
+    const effectiveCashPrice = (totalPrice && cashDisc > 0 && cashDisc < 70)
+      ? Math.round(totalPrice * (1 - cashDisc / 100))
+      : totalPrice;
+    const dpMin = Number(o.down_payment_min) || ((totalPrice && Number(o.down_payment_pct)) ? Math.round(totalPrice * Number(o.down_payment_pct) / 100) : 0);
+
+    if (maxPrice) {
+      const refPrice = isCash ? effectiveCashPrice : totalPrice;
+      if (refPrice > 0) {
+        if (refPrice <= maxPrice) {
+          score += 28;
+        } else if (refPrice <= maxPrice * 1.2) {
+          score += 12;
+          isClose = true;
+        } else if (isCash && !cashDisc && refPrice <= maxPrice * 1.38) {
+          // سعر التقسيط أعلى شوية بس مع خصم الكاش المعتاد (25-35%) يدخل في الميزانية
+          score += 6;
+          isClose = true;
+        } else {
+          continue;
+        }
+      } else if (dpMin > 0 && dpMin <= maxPrice) {
+        score += 4;
+        isClose = true;
+      } else {
+        continue;
+      }
+    }
+
+    if (maxDP && !isCash) {
+      if (dpMin > 0) {
+        if (dpMin <= maxDP) score += 26;
+        else if (dpMin <= maxDP * 1.25) { score += 10; isClose = true; }
+        else continue;
+      } else if (totalPrice > 0 && totalPrice <= maxDP) {
+        score += 20;
+      } else {
+        score -= 4;
+        isClose = true;
+      }
+    }
+
+    // 5) فلتر سنين التقسيط أو أفضلية الكاش
+    if (isCash) {
+      if (CASH_RE.test(hay) || cashDisc > 0 || (totalPrice > 0 && dpMin === totalPrice)) {
+        score += 16;
+      }
+    } else if (minYears) {
+      const yrs = Number(o.installment_years_max) || 0;
+      if (yrs >= minYears) score += 18;
+      else if (yrs >= minYears - 1 && yrs > 0) { score += 7; isClose = true; }
+      else if (yrs > 0 && yrs < minYears - 2) continue;
+    }
+
+    // 6) كلمات إضافية (زي متأجر، عائد، تشطيب، ريسيل...)
+    for (const kw of keywords) {
+      if (kw.length >= 2 && hay.toLowerCase().includes(kw.toLowerCase())) score += 7;
+    }
+
+    // استبعاد العروض اللي الاستلام فيها مجهول لو لقينا عروض استلام فوري حقيقية كافية
+    const missingImmediate = maxDelivery === 0 && !(delivNum === 0 || hasImmediateText || (delivNum !== null && delivNum <= 1) || hasNearText);
+
+    scored.push({
+      ...o,
+      _score: score,
+      _missingImmediate: missingImmediate,
+      match_tier: isClose ? 'Close Match' : 'Exact Match'
+    });
+  }
+
+  // لو في عروض استلام فوري/قريب فعلاً، نستبعد اللي الاستلام فيها مجهول تماماً
+  const withKnownDeliv = scored.filter(x => !x._missingImmediate);
+  const pool = withKnownDeliv.length >= 2 ? withKnownDeliv : scored;
+
+  pool.sort((a, b) => {
+    if (a.match_tier !== b.match_tier) return a.match_tier === 'Exact Match' ? -1 : 1;
+    if (b._score !== a._score) return b._score - a._score;
+    return new Date(b.source_updated_at || 0).getTime() - new Date(a.source_updated_at || 0).getTime();
+  });
+
+  // منع تكرار نفس المشروع عشان العميل يشوف مشاريع متنوعة (لحد 8 مشاريع)
+  const seenProjects = new Set();
+  const diverse = [];
+  for (const item of pool) {
+    const pKey = item.project_name && item.project_name !== 'غير محدد'
+      ? `${item.project_name.toLowerCase()}|${(item.developer_name || '').toLowerCase()}`
+      : `id:${item.id}`;
+    if (seenProjects.has(pKey)) continue;
+    seenProjects.add(pKey);
+    const { _score, _missingImmediate, ...cleanItem } = item;
+    diverse.push(cleanItem);
+    if (diverse.length >= 8) break;
+  }
+
+  return diverse;
 }
 
 const app = express();
@@ -412,61 +606,56 @@ app.post('/api/match', requireAuth, async (req, res) => {
     const query = (req.body?.query || '').trim();
     if (!query) return res.status(400).json({ error: 'Please enter a client request first.' });
 
-    const parsePrompt = `حوّل ريكويست العميل العقاري لـ JSON للبحث في قاعدة البيانات:
+    const parsePrompt = `حوّل ريكويست العميل العقاري المصري لـ JSON للبحث بدقة:
 {
-  "areas": ["من القائمة: ${VALID_AREAS.join('، ')} — أو null لو مش محددة"],
+  "areas": ["من القائمة فقط: ${VALID_AREAS.join('، ')} — أو [] لو مش محددة"],
   "activity": "سكني | تجاري | إداري | طبي | فندقي | null",
-  "max_down_payment": null,
+  "unit_type": "شقة | فيلا | محل | مكتب | عيادة | شاليه | وحدة فندقية | null",
   "max_total_price": null,
+  "max_down_payment": null,
   "min_installment_years": null,
-  "max_delivery_years": null
+  "max_delivery_years": null,
+  "is_cash": false,
+  "keywords": ["كلمات إضافية مهمة زي متأجر أو عائد أو تشطيب"]
 }
-الأرقام بالجنيه المصري (700 ألف = 700000).`;
+قواعد:
+- الأرقام بالجنيه المصري (10 مليون = 10000000، 700 ألف = 700000).
+- لو العميل قال "كاش بحدود 10 مليون"، خلي is_cash = true و max_total_price = 10000000 و max_down_payment = null.
+- لو قال "استلام فوري"، خلي max_delivery_years = 0.
+- لو قال "محل"، خلي activity = "تجاري" و unit_type = "محل".`;
 
-    const filters = await callGemini({ systemPrompt: parsePrompt, parts: [{ text: query }], jsonMode: true, tier: 'text' });
-    const qEmbedding = await getEmbedding(query);
-
-    const { data: rawMatches, error } = await supabase.rpc('match_client_request', {
-      p_areas: Array.isArray(filters.areas) && filters.areas.length ? filters.areas : null,
-      p_activity: filters.activity || null,
-      p_max_down_payment: Number(filters.max_down_payment) || null,
-      p_max_total_price: Number(filters.max_total_price) || null,
-      p_min_installment_years: Number(filters.min_installment_years) || null,
-      p_max_delivery_years: filters.max_delivery_years !== null && filters.max_delivery_years !== undefined ? Number(filters.max_delivery_years) : null,
-      p_query_embedding: qEmbedding,
-      p_limit: 6
-    });
-    if (error) throw error;
-
-    let matches = rawMatches || [];
-    const ids = matches.map(m => m.id).filter(Boolean);
-    if (ids.length) {
-      const { data: extras } = await supabase
+    const [filters, offersRes, groupsRes] = await Promise.all([
+      callGemini({ systemPrompt: parsePrompt, parts: [{ text: query }], jsonMode: true, tier: 'text' }),
+      supabase
         .from('market_offers')
-        .select('id, group_id, group_name, location_details, maps_url, raw_excerpt')
-        .in('id', ids);
-      const gIds = [...new Set((extras || []).map(e => e.group_id).filter(Boolean))];
-      const { data: grps } = gIds.length
-        ? await supabase.from('whatsapp_groups').select('id, group_name, default_developer, default_project, default_area, group_invite_url, maps_url').in('id', gIds)
-        : { data: [] };
-      const gMap = new Map((grps || []).map(g => [g.id, g]));
-      const eMap = new Map((extras || []).map(e => [e.id, e]));
-      matches = matches.map(m => {
-        const ex = eMap.get(m.id);
-        const g = ex ? gMap.get(ex.group_id) : null;
-        return sanitizeOfferForDisplay({
-          ...m,
-          group_name: ex?.group_name || g?.group_name || null,
-          location_details: ex?.location_details || null,
-          maps_url: ex?.maps_url || g?.maps_url || null,
-          raw_excerpt: ex?.raw_excerpt || null
-        }, g);
-      });
-    }
+        .select('id, group_id, group_name, developer_name, project_name, area, location_details, maps_url, activity_type, unit_type, area_sqm_min, area_sqm_max, total_price_min, down_payment_min, down_payment_pct, installment_years_max, delivery_years, cash_discount_pct, payment_notes, summary_for_search, raw_excerpt, contact_name, contact_phone, source_updated_at')
+        .eq('status', 'active')
+        .order('source_updated_at', { ascending: false })
+        .limit(1200),
+      supabase
+        .from('whatsapp_groups')
+        .select('id, group_name, default_developer, default_project, default_area, default_sub_area, default_activity, group_invite_url, maps_url')
+    ]);
+
+    if (offersRes.error) throw offersRes.error;
+    const gMap = new Map((groupsRes.data || []).map(g => [g.id, g]));
+    const sanitizedPool = (offersRes.data || []).map(o => sanitizeOfferForDisplay(o, gMap.get(o.group_id)));
+
+    const matches = smartMatchOffers(sanitizedPool, filters || {}, query);
+
+    const summaryParts = [];
+    if (filters?.activity) summaryParts.push(filters.activity);
+    if (filters?.unit_type) summaryParts.push(filters.unit_type);
+    if (Array.isArray(filters?.areas) && filters.areas.length) summaryParts.push(filters.areas.join(' / '));
+    if (filters?.is_cash) summaryParts.push('Cash');
+    if (filters?.max_total_price) summaryParts.push(`≤ ${(Number(filters.max_total_price) / 1000000).toFixed(1).replace(/\.0$/, '')}M`);
+    if (filters?.max_down_payment && !filters?.is_cash) summaryParts.push(`DP ≤ ${Math.round(Number(filters.max_down_payment) / 1000)}K`);
+    if (filters?.max_delivery_years === 0) summaryParts.push('Immediate Delivery');
+    else if (filters?.max_delivery_years) summaryParts.push(`Delivery ≤ ${filters.max_delivery_years}y`);
 
     let advice = '';
     if (matches.length > 0) {
-      const cleanList = matches.map(m => ({
+      const cleanList = matches.slice(0, 6).map(m => ({
         project_name: m.project_name !== 'غير محدد' ? m.project_name : null,
         developer_name: m.developer_name !== 'غير محدد' ? m.developer_name : null,
         location: m.location_details || (m.area !== 'أخرى' ? m.area : null),
@@ -475,21 +664,33 @@ app.post('/api/match', requireAuth, async (req, res) => {
         area_sqm_min: m.area_sqm_min,
         area_sqm_max: m.area_sqm_max,
         total_price_min: m.total_price_min,
+        cash_discount_pct: m.cash_discount_pct,
         down_payment_min: m.down_payment_min,
         down_payment_pct: m.down_payment_pct,
         installment_years_max: m.installment_years_max,
         delivery_years: m.delivery_years,
-        payment_notes: m.payment_notes
+        payment_notes: m.payment_notes,
+        match_tier: m.match_tier
       }));
       const rawAdvice = await callGemini({
         systemPrompt: CLIENT_PITCH_PROMPT,
-        parts: [{ text: `طلب العميل: ${query}\n\nالعروض المتاحة:\n${JSON.stringify(cleanList, null, 2)}` }],
+        parts: [{ text: `طلب العميل: ${query}\n\nالعروض المتاحة (${cleanList.length} مشاريع — اذكرهم كلهم في الرسالة):\n${JSON.stringify(cleanList, null, 2)}` }],
         jsonMode: false, tier: 'heavy', temperature: 0.2
       });
       advice = normalizeWhatsAppPitch(rawAdvice);
     }
 
-    res.json({ filters, matches, advice, model: lastUsedModel });
+    res.json({
+      filters,
+      matches,
+      advice,
+      meta: {
+        totalScanned: sanitizedPool.length,
+        matchedCount: matches.length,
+        filterSummary: summaryParts.join(' · ')
+      },
+      model: lastUsedModel
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -553,6 +754,8 @@ app.get('/', (_req, res) => {
     .tags{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;max-width:48%}
     .tag{font-size:11px;padding:3px 7px;border-radius:6px;background:var(--s2);border:1px solid var(--border);color:var(--t2)}
     .tag-grp{color:#e4e4e7;border-color:#353a48}
+    .tag-exact{color:#34d399;border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.08)}
+    .tag-close{color:#fbbf24;border-color:rgba(251,191,36,.32);background:rgba(251,191,36,.08)}
     .specs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:9px 0;border-top:1px solid #1b1e25;border-bottom:1px solid #1b1e25}
     .sl{font-size:10.5px;color:var(--muted);text-transform:uppercase}
     .sv{font-size:13px;font-weight:600;margin-top:2px}
@@ -603,11 +806,11 @@ app.get('/', (_req, res) => {
 
         <div class="card" id="resBox" style="display:none">
           <div class="head">
-            <div><h2 class="title">Client-Ready WhatsApp Pitch</h2><div class="sub">Clean Arabic message ready to paste directly to your client</div></div>
+            <div><h2 class="title">Client-Ready WhatsApp Pitch</h2><div class="sub" id="matchMeta">Clean Arabic message ready to paste directly to your client</div></div>
             <button class="btn btn-p btn-sm" id="copyPitchBtn" onclick="copyText(lastAdvice,this)">Copy Pitch</button>
           </div>
           <div class="pitch" id="advice"></div>
-          <div class="head" style="margin-top:14px"><h2 class="title">Matched Offers</h2></div>
+          <div class="head" style="margin-top:14px"><h2 class="title">Matched Offers</h2><span class="sub" id="matchCountLbl"></span></div>
           <div id="cards" class="list"></div>
         </div>
 
@@ -693,14 +896,15 @@ app.get('/', (_req, res) => {
       var lines=[];
       var proj=(o.project_name&&o.project_name!=='غير محدد')?o.project_name:'';
       var dev=(o.developer_name&&o.developer_name!=='غير محدد')?o.developer_name:'';
-      var title=proj?('*'+proj+'*'+(dev&&dev!==proj?' — '+dev:'')):('*'+(dev||'عرض عقاري')+'*');
-      lines.push('▪️ '+title);
+      var title=proj?('مشروع *'+proj+'*'+(dev&&dev!==proj?' — '+dev:'')):('*'+(dev||'عرض عقاري')+'*');
+      lines.push('• '+title);
       var loc=o.location_details||(o.area&&o.area!=='أخرى'?o.area:'');
       if(loc) lines.push('- الموقع: '+loc);
       var kind=[o.activity_type,o.unit_type].filter(function(x){return x&&x!=='مختلط';}).join(' — ');
       if(kind) lines.push('- النوع: '+kind);
       if(o.area_sqm_min) lines.push('- المساحة: '+o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?' – '+o.area_sqm_max:'')+' م²');
       if(o.total_price_min) lines.push('- السعر: '+Number(o.total_price_min).toLocaleString('en-US')+' ج.م');
+      if(o.cash_discount_pct) lines.push('- خصم الكاش: '+o.cash_discount_pct+'%');
       if(o.down_payment_pct||o.down_payment_min){
         var dp=[]; if(o.down_payment_pct)dp.push(o.down_payment_pct+'%'); if(o.down_payment_min)dp.push(Number(o.down_payment_min).toLocaleString('en-US')+' ج.م');
         lines.push('- المقدم: '+dp.join(' — '));
@@ -720,11 +924,12 @@ app.get('/', (_req, res) => {
       var dp=o.down_payment_pct&&o.down_payment_min?(o.down_payment_pct+'% ('+fmtEgp(o.down_payment_min)+')'):o.down_payment_min?fmtEgp(o.down_payment_min):o.down_payment_pct?o.down_payment_pct+'%':'-';
       var sqm=o.area_sqm_min?(o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?'–'+o.area_sqm_max:'')+' sqm'):'-';
       var locLabel=o.location_details||(o.area&&o.area!=='أخرى'?o.area:'');
+      var tierTag=o.match_tier?'<span class="tag '+(o.match_tier==='Exact Match'?'tag-exact':'tag-close')+'">'+esc(o.match_tier)+'</span>':'';
       var mapsBtn=o.maps_url?'<a class="btn btn-map btn-sm" target="_blank" rel="noopener" href="'+esc(o.maps_url)+'">Google Maps</a>':'';
       var grpLink=o.group_invite_url?'<a class="btn btn-wa btn-sm" target="_blank" rel="noopener" href="'+esc(o.group_invite_url)+'">Open Group</a>':'';
       return '<div class="offer">'
         +'<div class="otop"><div><div class="oname">'+esc(o.project_name||'غير محدد')+'</div><div class="odev">'+esc(o.developer_name||'')+(o.group_name?' · جروب: '+esc(o.group_name):'')+'</div></div>'
-        +'<div class="tags">'+(locLabel?'<span class="tag tag-grp">'+esc(locLabel)+'</span>':'')+(o.activity_type?'<span class="tag">'+esc(o.activity_type)+'</span>':'')+(o.unit_type?'<span class="tag">'+esc(o.unit_type)+'</span>':'')+'</div></div>'
+        +'<div class="tags">'+tierTag+(locLabel?'<span class="tag tag-grp">'+esc(locLabel)+'</span>':'')+(o.activity_type?'<span class="tag">'+esc(o.activity_type)+'</span>':'')+(o.unit_type?'<span class="tag">'+esc(o.unit_type)+'</span>':'')+'</div></div>'
         +'<div class="specs"><div><div class="sl">Price</div><div class="sv">'+esc(fmtEgp(o.total_price_min))+'</div></div><div><div class="sl">Down Payment</div><div class="sv">'+esc(dp)+'</div></div><div><div class="sl">Installments</div><div class="sv">'+(o.installment_years_max?o.installment_years_max+' yrs':'-')+'</div></div><div><div class="sl">Area</div><div class="sv">'+esc(sqm)+'</div></div></div>'
         +(o.payment_notes||o.summary_for_search?'<div class="notes">'+esc(o.payment_notes||o.summary_for_search)+'</div>':'')
         +'<div class="rawbox" id="'+rid+'"><b>الرسالة الأصلية في جروب ('+esc(o.group_name||'غير معروف')+')'+(o.contact_name?' — '+esc(o.contact_name):'')+':</b>\\n'+esc(o.raw_excerpt||'غير متوفرة')+'</div>'
@@ -824,6 +1029,8 @@ app.get('/', (_req, res) => {
         if(d.error){matchErr.textContent=d.error;return;}
         lastMatches=d.matches||[]; lastAdvice=d.advice||'';
         resBox.style.display='block';
+        matchMeta.textContent=(d.meta&&d.meta.filterSummary?d.meta.filterSummary+' — ':'')+'Scanned '+(d.meta?d.meta.totalScanned:0)+' active offers';
+        matchCountLbl.textContent=lastMatches.length+' projects matched';
         advice.innerHTML=lastAdvice?renderWhatsAppHtml(lastAdvice):'لا توجد عروض مطابقة حالياً.';
         copyPitchBtn.style.display=lastAdvice?'inline-flex':'none';
         cards.innerHTML=lastMatches.length?lastMatches.map(function(m,i){return renderOffer(m,true,i);}).join(''):'<div class="empty">No matches found.</div>';
