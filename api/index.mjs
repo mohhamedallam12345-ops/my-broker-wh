@@ -32,15 +32,39 @@ function cleanBrokerName(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
   s = s.replace(/^(خاص|private)\s*:\s*/i, '');
-  s = s.replace(/\s*[&+x\/|–-]\s*(b\.?\s*e?l?m?e?t?r|balmetr|بالمتر|green|جرين|brokers?|sales|team|group|جروب).*$/i, '');
-  s = s.replace(/^(b\.?\s*e?l?m?e?t?r|balmetr|بالمتر|green|جرين)\s*[&+x\/|–-]\s*/i, '');
-  s = s.replace(/\s*(بالمتر|b\.?\s*e?l?metr|balmetr)\s*/ig, ' ');
+  s = s.replace(/\s*[&+x\/|–-]\s*(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr|بالمتر|green|جرين|brokers?|sales|team|group|جروب).*$/i, '');
+  s = s.replace(/^(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr|بالمتر|green|جرين)\s*[&+x\/|–-]\s*/i, '');
+  s = s.replace(/\b(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr)\b/ig, '');
+  s = s.replace(/(بالمتر)/g, '');
   return s.replace(/\s{2,}/g, ' ').replace(/^[\s&+x\/|–-]+|[\s&+x\/|–-]+$/g, '').trim();
+}
+
+function cleanMapsQuery(parts) {
+  const cleaned = parts
+    .map(p => cleanBrokerName(p))
+    .filter(p => p && p !== 'أخرى' && p !== 'غير محدد' && p !== 'مختلط');
+  const unique = [...new Set(cleaned)];
+  if (!unique.length) return null;
+  return `${unique.join(' ')} Egypt`;
 }
 
 function buildMapsUrl(query) {
   const q = String(query || '').trim();
   return q ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}` : null;
+}
+
+function normalizeWhatsAppPitch(raw) {
+  if (!raw) return '';
+  return String(raw)
+    .replace(/\r/g, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '*$1*')
+    .replace(/^#{1,6}\s*/gm, '')
+    .replace(/^\s*---+\s*$/gm, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^\s*•\s*اللوكيشن\s*:?\s*$/gm, '')
+    .replace(/\s*[&+]\s*(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr|بالمتر|green)\b/ig, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function extractJsonObject(raw) {
@@ -152,23 +176,20 @@ async function lookupEgyptRealEstate({ groupName = '', developerName = '', proje
   "area": "واحدة فقط من: ${VALID_AREAS.join(' | ')}",
   "sub_area": "الحي أو المنطقة الدقيقة (R8 / R7 / الداون تاون / المستثمرين / بيت الوطن / محور بن زايد...) أو null",
   "activity_type": "سكني | تجاري | إداري | طبي | فندقي | مختلط",
-  "maps_query": "جملة بحث دقيقة لفتح موقع المشروع على Google Maps بالإنجليزي (مثلاً: Janora Residence Orbis New Administrative Capital Egypt)"
+  "maps_query": "جملة بحث قصيرة بالإنجليزي لفتح موقع المشروع على Google Maps (مثلاً: Degla Square Maadi Egypt)"
 }`;
 
   let info = null;
-  // 1) محاولة ببحث جوجل أولاً لو متاح
   try {
     info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: true, tier: 'heavy' });
   } catch {}
-
-  // 2) Fallback تلقائي لمعرفة الموديل الداخلية لو أداة البحث مش مفعّلة أو عليها ضغط
   if (!info || !Object.keys(info).length) {
     info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: false, tier: 'text' });
   }
 
   return {
     developer_name: cleanBrokerName(info?.developer_name || cleanDev || cleanGrp) || null,
-    project_name: (info?.project_name || '').trim() || null,
+    project_name: cleanBrokerName(info?.project_name) || null,
     area: VALID_AREAS.includes(info?.area) ? info.area : null,
     sub_area: (info?.sub_area || '').trim() || null,
     activity_type: (info?.activity_type || '').trim() || null,
@@ -176,15 +197,45 @@ async function lookupEgyptRealEstate({ groupName = '', developerName = '', proje
   };
 }
 
-const CLIENT_PITCH_PROMPT = `أنت مستشار عقاري مصري محترف. اكتب رسالة جاهزة بالعربي (عامية مهنية راقية ومختصرة) موجهة للعميل مباشرة عشان البروكر ياخدها كوبي ويبعتها واتساب فوراً، اعتماداً على العروض المتاحة فقط (ممنوع تأليف أي رقم).
-لكل مشروع:
-*اسم المشروع — اسم المطور*
-• الموقع: ... (اذكر المنطقة والحي لو موجود)
-• نوع الوحدة والمساحة: ... (لو موجودة)
-• السعر يبدأ من: ... ج.م (لو موجود)
-• المقدم والتقسيط: ...
-• اللوكيشن على الخريطة: رابط maps_url (لو موجود)
-قواعد: ممنوع ذكر أرقام سيلز أو أسماء جروبات. أي معلومة مش موجودة متكتبهاش.`;
+const CLIENT_PITCH_PROMPT = `أنت مستشار عقاري مصري شاطر. اكتب رسالة واتساب قصيرة وشيك بالعربي (عامية مهنية راقية) جاهزة تتبعت للعميل مباشرة من غير أي تعديل، اعتماداً على البيانات المتاحة فقط (ممنوع تأليف أي رقم).
+
+الشكل المطلوب بالظبط:
+سطر ترحيب قصير جداً (مثلاً: أهلاً بحضرتك يا فندم، بناءً على طلبك دي أنسب الفرص المتاحة حالياً:)
+
+بعدين لكل مشروع بلوك نظيف مفصول بسطر فاضي:
+▪️ *اسم المشروع* — اسم المطور
+- الموقع: المنطقة (اكتبها بس لو معروفة، ممنوع تكتب "أخرى")
+- النوع والمساحة: ... (لو موجودين)
+- السعر: ... ج.م (لو موجود)
+- السداد والاستلام: ...
+
+سطر ختامي بسيط يسأله أي مشروع أنسب له عشان نبعتله البروشور واللوكيشن ونرتب معاينة.
+
+قواعد صارمة جداً:
+- ممنوع نهائياً تحط أي روابط (لا روابط Google Maps ولا غيرها) جوه الرسالة عشان متبوظش شكلها على الواتساب.
+- ممنوع تستخدم نجمتين (**) — استخدم نجمة واحدة بس (*الاسم*) عشان تطلع Bold مظبوط على الواتساب.
+- ممنوع تكتب أرقام قبل اسم المشروع الإنجليزي (استخدم ▪️ بس عشان العربي والإنجليزي ميلخبطوش بعض).
+- ممنوع تذكر أسماء شركات بروكريدج أو أرقام سيلز أو أسماء جروبات أو كلمة "أخرى" أو "غير محدد".
+- ممنوع تحط خطوط فاصلة (---).`;
+
+function sanitizeOfferForDisplay(o, g) {
+  const cleanDev = cleanBrokerName(o.developer_name) || cleanBrokerName(g?.default_developer) || o.developer_name || '';
+  const cleanProj = cleanBrokerName(o.project_name) || cleanBrokerName(g?.default_project) || o.project_name || 'غير محدد';
+  const area = (o.area && o.area !== 'أخرى') ? o.area : (g?.default_area || 'أخرى');
+  const mapsQ = cleanMapsQuery([cleanProj, cleanDev, area]);
+  const existingMaps = o.maps_url || g?.maps_url || '';
+  const hasDirtyMaps = /b\.?e?lmetr|balmetr|%D8%A3%D8%AE%D8%B1%D9%89/i.test(existingMaps);
+
+  return {
+    ...o,
+    developer_name: cleanDev,
+    project_name: cleanProj,
+    area,
+    group_name: o.group_name || g?.group_name || null,
+    group_invite_url: g?.group_invite_url || null,
+    maps_url: (!existingMaps || hasDirtyMaps) ? buildMapsUrl(mapsQ) : existingMaps
+  };
+}
 
 const app = express();
 app.use(express.json({ limit: '4mb' }));
@@ -211,15 +262,7 @@ app.get('/api/status', requireAuth, async (_req, res) => {
     ]);
 
     const groupMap = new Map((groups || []).map(g => [g.id, g]));
-    const enrichedRecent = (recent || []).map(o => {
-      const g = groupMap.get(o.group_id);
-      return {
-        ...o,
-        group_name: o.group_name || g?.group_name || null,
-        group_invite_url: g?.group_invite_url || null,
-        maps_url: o.maps_url || g?.maps_url || null
-      };
-    });
+    const enrichedRecent = (recent || []).map(o => sanitizeOfferForDisplay(o, groupMap.get(o.group_id)));
 
     res.json({
       offersCount: offersCount || 0,
@@ -238,15 +281,13 @@ app.post('/api/groups/update', requireAuth, async (req, res) => {
     const { id, default_developer, default_project, default_area, default_sub_area, default_activity, maps_url, group_invite_url, applyToOffers } = req.body || {};
     if (!id) return res.status(400).json({ error: 'Missing group id' });
 
-    const finalMaps = (maps_url || '').trim() || (
-      (default_project || default_developer) && default_area
-        ? buildMapsUrl(`${default_project || ''} ${default_developer || ''} ${default_sub_area || ''} ${default_area} Egypt`)
-        : null
-    );
+    const cleanDev = cleanBrokerName(default_developer);
+    const cleanPrj = cleanBrokerName(default_project);
+    const finalMaps = (maps_url || '').trim() || buildMapsUrl(cleanMapsQuery([cleanPrj, cleanDev, default_sub_area, default_area]));
 
     const payload = {
-      default_developer: (default_developer || '').trim() || null,
-      default_project: (default_project || '').trim() || null,
+      default_developer: cleanDev || null,
+      default_project: cleanPrj || null,
       default_area: (default_area || '').trim() || null,
       default_sub_area: (default_sub_area || '').trim() || null,
       default_activity: (default_activity || '').trim() || null,
@@ -282,7 +323,6 @@ app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
     let fixedGroups = 0;
     let fixedOffers = 0;
 
-    // 1) تعلم 3 جروبات في الدفعة عشان Vercel ميعملش Timeout
     const { data: unlearned } = await supabase
       .from('whatsapp_groups')
       .select('id, group_jid, group_name')
@@ -313,12 +353,14 @@ app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
       if (upd.maps_url) offerUpd.maps_url = upd.maps_url;
 
       await supabase.from('market_offers').update(offerUpd).eq('group_id', g.id).eq('area', 'أخرى');
-      if (upd.maps_url) {
-        await supabase.from('market_offers').update({ maps_url: upd.maps_url, group_name: g.group_name }).eq('group_id', g.id).is('maps_url', null);
+      if (upd.default_developer || upd.maps_url) {
+        const cleanUpd = { group_name: g.group_name };
+        if (upd.default_developer) cleanUpd.developer_name = upd.default_developer;
+        if (upd.maps_url) cleanUpd.maps_url = upd.maps_url;
+        await supabase.from('market_offers').update(cleanUpd).eq('group_id', g.id).is('maps_url', null);
       }
     }
 
-    // 2) لما الجروبات تخلص، نصلح باقي العروض اللي لسه من غير مابس أو منطقتها "أخرى" (3 في الدفعة)
     if (!unlearned || !unlearned.length) {
       const { data: needsFix } = await supabase
         .from('market_offers')
@@ -339,7 +381,7 @@ app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
         const newArea = (o.area && o.area !== 'أخرى') ? o.area : (loc.area || 'أخرى');
         const newDev = loc.developer_name || cleanDev || o.developer_name;
         const newProj = (cleanProj && cleanProj !== 'غير محدد') ? cleanProj : (loc.project_name || o.project_name);
-        const newMaps = o.maps_url || loc.maps_url || buildMapsUrl(`${newProj !== 'غير محدد' ? newProj : ''} ${newDev} ${newArea !== 'أخرى' ? newArea : ''} Egypt`);
+        const newMaps = loc.maps_url || buildMapsUrl(cleanMapsQuery([newProj, newDev, newArea]));
         const locDet = [newArea !== 'أخرى' ? newArea : null, loc.sub_area].filter(Boolean).join(' — ') || null;
 
         await supabase.from('market_offers').update({
@@ -405,39 +447,46 @@ app.post('/api/match', requireAuth, async (req, res) => {
         .in('id', ids);
       const gIds = [...new Set((extras || []).map(e => e.group_id).filter(Boolean))];
       const { data: grps } = gIds.length
-        ? await supabase.from('whatsapp_groups').select('id, group_name, group_invite_url, maps_url').in('id', gIds)
+        ? await supabase.from('whatsapp_groups').select('id, group_name, default_developer, default_project, default_area, group_invite_url, maps_url').in('id', gIds)
         : { data: [] };
       const gMap = new Map((grps || []).map(g => [g.id, g]));
       const eMap = new Map((extras || []).map(e => [e.id, e]));
       matches = matches.map(m => {
         const ex = eMap.get(m.id);
         const g = ex ? gMap.get(ex.group_id) : null;
-        return {
+        return sanitizeOfferForDisplay({
           ...m,
           group_name: ex?.group_name || g?.group_name || null,
-          group_invite_url: g?.group_invite_url || null,
           location_details: ex?.location_details || null,
-          maps_url: ex?.maps_url || g?.maps_url || buildMapsUrl(`${m.project_name} ${m.developer_name} ${m.area} Egypt`),
+          maps_url: ex?.maps_url || g?.maps_url || null,
           raw_excerpt: ex?.raw_excerpt || null
-        };
+        }, g);
       });
     }
 
     let advice = '';
     if (matches.length > 0) {
       const cleanList = matches.map(m => ({
-        project_name: m.project_name, developer_name: m.developer_name, area: m.area,
-        location_details: m.location_details, maps_url: m.maps_url, activity_type: m.activity_type,
-        unit_type: m.unit_type, area_sqm_min: m.area_sqm_min, total_price_min: m.total_price_min,
-        down_payment_min: m.down_payment_min, down_payment_pct: m.down_payment_pct,
-        installment_years_max: m.installment_years_max, delivery_years: m.delivery_years,
+        project_name: m.project_name !== 'غير محدد' ? m.project_name : null,
+        developer_name: m.developer_name !== 'غير محدد' ? m.developer_name : null,
+        location: m.location_details || (m.area !== 'أخرى' ? m.area : null),
+        activity_type: m.activity_type,
+        unit_type: m.unit_type,
+        area_sqm_min: m.area_sqm_min,
+        area_sqm_max: m.area_sqm_max,
+        total_price_min: m.total_price_min,
+        down_payment_min: m.down_payment_min,
+        down_payment_pct: m.down_payment_pct,
+        installment_years_max: m.installment_years_max,
+        delivery_years: m.delivery_years,
         payment_notes: m.payment_notes
       }));
-      advice = await callGemini({
+      const rawAdvice = await callGemini({
         systemPrompt: CLIENT_PITCH_PROMPT,
         parts: [{ text: `طلب العميل: ${query}\n\nالعروض المتاحة:\n${JSON.stringify(cleanList, null, 2)}` }],
         jsonMode: false, tier: 'heavy', temperature: 0.2
-      }) || '';
+      });
+      advice = normalizeWhatsAppPitch(rawAdvice);
     }
 
     res.json({ filters, matches, advice, model: lastUsedModel });
@@ -456,8 +505,9 @@ app.get('/', (_req, res) => {
   <style>
     :root{--bg:#09090b;--surface:#111216;--s2:#171920;--border:#23262f;--bh:#353a48;--text:#f4f4f5;--t2:#a1a1aa;--muted:#71717a;--map:#60a5fa;--wa:#34d399}
     *{box-sizing:border-box}
+    html,body{overflow-x:hidden}
     body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px 12px 54px}
-    .wrap{max-width:880px;margin:0 auto}
+    .wrap{max-width:860px;margin:0 auto;width:100%}
     .topbar{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--border);margin-bottom:14px}
     h1{margin:0;font-size:19px;font-weight:600}
     .sub{font-size:12px;color:var(--muted);margin-top:2px}
@@ -467,7 +517,7 @@ app.get('/', (_req, res) => {
     .tabs{display:flex;gap:8px;margin-bottom:14px}
     .tab{background:var(--surface);border:1px solid var(--border);color:var(--t2);padding:8px 14px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer}
     .tab.active{background:var(--text);color:var(--bg);border-color:var(--text)}
-    .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:15px;margin-bottom:13px}
+    .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:15px;margin-bottom:13px;overflow:hidden}
     .head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:11px}
     .title{margin:0;font-size:14px;font-weight:600}
     textarea,input,select{width:100%;background:#0b0c0f;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-size:13.5px;font-family:inherit;outline:none}
@@ -480,20 +530,34 @@ app.get('/', (_req, res) => {
     .btn-wa{background:rgba(16,185,129,.1);color:var(--wa);border-color:rgba(16,185,129,.3)}
     .btn-sm{padding:5px 9px;font-size:11.5px}
     .btn:disabled{opacity:.45;cursor:wait}
-    .pitch{background:#0b0c0f;border:1px solid var(--border);border-radius:9px;padding:13px;direction:rtl;text-align:right;white-space:pre-wrap;line-height:1.8;font-size:14px}
+    .pitch{
+      background:#0e1513;
+      border:1px solid rgba(52,211,153,.22);
+      border-radius:10px;
+      padding:14px 15px;
+      direction:rtl;
+      text-align:right;
+      white-space:pre-wrap;
+      overflow-wrap:anywhere;
+      word-break:break-word;
+      line-height:1.85;
+      font-size:14.5px;
+      color:#f1f5f9;
+    }
+    .pitch strong{color:#ffffff;font-weight:700}
     .list{display:flex;flex-direction:column;gap:10px}
-    .offer{background:#0c0d10;border:1px solid var(--border);border-radius:10px;padding:13px}
+    .offer{background:#0c0d10;border:1px solid var(--border);border-radius:10px;padding:13px;overflow:hidden}
     .otop{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;direction:rtl;text-align:right;margin-bottom:9px}
-    .oname{font-size:15px;font-weight:600}
-    .odev{font-size:12.5px;color:var(--t2);margin-top:2px}
-    .tags{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}
+    .oname{font-size:15px;font-weight:600;overflow-wrap:anywhere}
+    .odev{font-size:12.5px;color:var(--t2);margin-top:2px;overflow-wrap:anywhere}
+    .tags{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0;max-width:48%}
     .tag{font-size:11px;padding:3px 7px;border-radius:6px;background:var(--s2);border:1px solid var(--border);color:var(--t2)}
     .tag-grp{color:#e4e4e7;border-color:#353a48}
     .specs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:9px 0;border-top:1px solid #1b1e25;border-bottom:1px solid #1b1e25}
     .sl{font-size:10.5px;color:var(--muted);text-transform:uppercase}
     .sv{font-size:13px;font-weight:600;margin-top:2px}
-    .notes{direction:rtl;text-align:right;font-size:12.5px;color:var(--t2);line-height:1.6;margin-top:8px}
-    .rawbox{display:none;margin-top:9px;background:#09090b;border:1px dashed var(--bh);border-radius:8px;padding:10px;direction:rtl;text-align:right;font-size:12.5px;color:#d4d4d8;white-space:pre-wrap;line-height:1.65}
+    .notes{direction:rtl;text-align:right;font-size:12.5px;color:var(--t2);line-height:1.6;margin-top:8px;overflow-wrap:anywhere}
+    .rawbox{display:none;margin-top:9px;background:#09090b;border:1px dashed var(--bh);border-radius:8px;padding:10px;direction:rtl;text-align:right;font-size:12.5px;color:#d4d4d8;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;line-height:1.65}
     .foot{display:flex;justify-content:space-between;align-items:center;gap:7px;flex-wrap:wrap;margin-top:10px}
     .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
     .filters{display:grid;grid-template-columns:1fr 150px 130px;gap:8px;margin-bottom:11px}
@@ -539,8 +603,8 @@ app.get('/', (_req, res) => {
 
         <div class="card" id="resBox" style="display:none">
           <div class="head">
-            <div><h2 class="title">Client-Ready Pitch</h2><div class="sub">Arabic WhatsApp message with Maps links (zero internal contacts)</div></div>
-            <button class="btn btn-g btn-sm" id="copyPitchBtn" onclick="copyText(lastAdvice,this)">Copy Pitch</button>
+            <div><h2 class="title">Client-Ready WhatsApp Pitch</h2><div class="sub">Clean Arabic message ready to paste directly to your client</div></div>
+            <button class="btn btn-p btn-sm" id="copyPitchBtn" onclick="copyText(lastAdvice,this)">Copy Pitch</button>
           </div>
           <div class="pitch" id="advice"></div>
           <div class="head" style="margin-top:14px"><h2 class="title">Matched Offers</h2></div>
@@ -587,6 +651,9 @@ app.get('/', (_req, res) => {
     var ACTS = ['سكني','تجاري','إداري','طبي','فندقي','مختلط'];
 
     function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+    function renderWhatsAppHtml(txt){
+      return esc(txt).replace(/\\*([^\\*\\n]+)\\*/g, '<strong>$1</strong>');
+    }
     function getPwd(){return localStorage.getItem('broker_pwd')||'';}
     function authHeaders(){return {'Content-Type':'application/json','x-app-password':getPwd()};}
     function switchTab(t){
@@ -624,20 +691,23 @@ app.get('/', (_req, res) => {
     }
     function buildClientCopy(o){
       var lines=[];
-      var h=(o.project_name&&o.project_name!=='غير محدد')?(o.project_name+(o.developer_name&&o.developer_name!==o.project_name?' — '+o.developer_name:'')):(o.developer_name||'عرض عقاري');
-      lines.push('*'+h+'*');
-      var loc=o.location_details||[o.area,o.activity_type,o.unit_type].filter(Boolean).join(' | ');
-      if(loc) lines.push('• الموقع والنشاط: '+loc+(o.activity_type&&loc.indexOf(o.activity_type)===-1?' | '+o.activity_type:''));
-      if(o.area_sqm_min) lines.push('• المساحة: '+o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?' – '+o.area_sqm_max:'')+' م²');
-      if(o.total_price_min) lines.push('• السعر يبدأ من: '+Number(o.total_price_min).toLocaleString('en-US')+' ج.م');
+      var proj=(o.project_name&&o.project_name!=='غير محدد')?o.project_name:'';
+      var dev=(o.developer_name&&o.developer_name!=='غير محدد')?o.developer_name:'';
+      var title=proj?('*'+proj+'*'+(dev&&dev!==proj?' — '+dev:'')):('*'+(dev||'عرض عقاري')+'*');
+      lines.push('▪️ '+title);
+      var loc=o.location_details||(o.area&&o.area!=='أخرى'?o.area:'');
+      if(loc) lines.push('- الموقع: '+loc);
+      var kind=[o.activity_type,o.unit_type].filter(function(x){return x&&x!=='مختلط';}).join(' — ');
+      if(kind) lines.push('- النوع: '+kind);
+      if(o.area_sqm_min) lines.push('- المساحة: '+o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?' – '+o.area_sqm_max:'')+' م²');
+      if(o.total_price_min) lines.push('- السعر: '+Number(o.total_price_min).toLocaleString('en-US')+' ج.م');
       if(o.down_payment_pct||o.down_payment_min){
         var dp=[]; if(o.down_payment_pct)dp.push(o.down_payment_pct+'%'); if(o.down_payment_min)dp.push(Number(o.down_payment_min).toLocaleString('en-US')+' ج.م');
-        lines.push('• المقدم: '+dp.join(' — '));
+        lines.push('- المقدم: '+dp.join(' — '));
       }
-      if(o.installment_years_max) lines.push('• التقسيط: حتى '+o.installment_years_max+' سنوات');
-      if(o.delivery_years!=null&&o.delivery_years!=='') lines.push('• الاستلام: '+(Number(o.delivery_years)===0?'فوري':'خلال '+o.delivery_years+' سنوات'));
-      if(o.payment_notes) lines.push('• نظام السداد: '+o.payment_notes);
-      if(o.maps_url) lines.push('• اللوكيشن على الخريطة: '+o.maps_url);
+      if(o.installment_years_max) lines.push('- التقسيط: حتى '+o.installment_years_max+' سنوات');
+      if(o.delivery_years!=null&&o.delivery_years!=='') lines.push('- الاستلام: '+(Number(o.delivery_years)===0?'فوري':'خلال '+o.delivery_years+' سنوات'));
+      if(o.payment_notes) lines.push('- التفاصيل: '+o.payment_notes);
       return lines.join('\\n');
     }
     function toggleRaw(id){var el=document.getElementById(id); if(el) el.style.display=el.style.display==='block'?'none':'block';}
@@ -649,12 +719,12 @@ app.get('/', (_req, res) => {
       var rid=(isMatch?'m':'r')+'_raw_'+idx;
       var dp=o.down_payment_pct&&o.down_payment_min?(o.down_payment_pct+'% ('+fmtEgp(o.down_payment_min)+')'):o.down_payment_min?fmtEgp(o.down_payment_min):o.down_payment_pct?o.down_payment_pct+'%':'-';
       var sqm=o.area_sqm_min?(o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?'–'+o.area_sqm_max:'')+' sqm'):'-';
-      var locLabel=o.location_details||o.area||'أخرى';
+      var locLabel=o.location_details||(o.area&&o.area!=='أخرى'?o.area:'');
       var mapsBtn=o.maps_url?'<a class="btn btn-map btn-sm" target="_blank" rel="noopener" href="'+esc(o.maps_url)+'">Google Maps</a>':'';
       var grpLink=o.group_invite_url?'<a class="btn btn-wa btn-sm" target="_blank" rel="noopener" href="'+esc(o.group_invite_url)+'">Open Group</a>':'';
       return '<div class="offer">'
         +'<div class="otop"><div><div class="oname">'+esc(o.project_name||'غير محدد')+'</div><div class="odev">'+esc(o.developer_name||'')+(o.group_name?' · جروب: '+esc(o.group_name):'')+'</div></div>'
-        +'<div class="tags"><span class="tag tag-grp">'+esc(locLabel)+'</span>'+(o.activity_type?'<span class="tag">'+esc(o.activity_type)+'</span>':'')+(o.unit_type?'<span class="tag">'+esc(o.unit_type)+'</span>':'')+'</div></div>'
+        +'<div class="tags">'+(locLabel?'<span class="tag tag-grp">'+esc(locLabel)+'</span>':'')+(o.activity_type?'<span class="tag">'+esc(o.activity_type)+'</span>':'')+(o.unit_type?'<span class="tag">'+esc(o.unit_type)+'</span>':'')+'</div></div>'
         +'<div class="specs"><div><div class="sl">Price</div><div class="sv">'+esc(fmtEgp(o.total_price_min))+'</div></div><div><div class="sl">Down Payment</div><div class="sv">'+esc(dp)+'</div></div><div><div class="sl">Installments</div><div class="sv">'+(o.installment_years_max?o.installment_years_max+' yrs':'-')+'</div></div><div><div class="sl">Area</div><div class="sv">'+esc(sqm)+'</div></div></div>'
         +(o.payment_notes||o.summary_for_search?'<div class="notes">'+esc(o.payment_notes||o.summary_for_search)+'</div>':'')
         +'<div class="rawbox" id="'+rid+'"><b>الرسالة الأصلية في جروب ('+esc(o.group_name||'غير معروف')+')'+(o.contact_name?' — '+esc(o.contact_name):'')+':</b>\\n'+esc(o.raw_excerpt||'غير متوفرة')+'</div>'
@@ -740,7 +810,7 @@ app.get('/', (_req, res) => {
       oc.textContent=d.offersCount; gc.textContent=d.groupsCount; md.textContent=d.activeModel||'-';
       allRecent=d.recent||[]; allGroups=d.groups||[];
       var cur=areaFilter.value, set={};
-      allRecent.forEach(function(o){if(o.area)set[o.area]=true;});
+      allRecent.forEach(function(o){if(o.area&&o.area!=='أخرى')set[o.area]=true;});
       areaFilter.innerHTML='<option value="">All Areas</option>'+Object.keys(set).sort().map(function(a){return '<option'+(a===cur?' selected':'')+'>'+esc(a)+'</option>';}).join('');
       renderRecent(); renderGroups();
     }
@@ -754,7 +824,7 @@ app.get('/', (_req, res) => {
         if(d.error){matchErr.textContent=d.error;return;}
         lastMatches=d.matches||[]; lastAdvice=d.advice||'';
         resBox.style.display='block';
-        advice.textContent=lastAdvice||'لا توجد عروض مطابقة حالياً.';
+        advice.innerHTML=lastAdvice?renderWhatsAppHtml(lastAdvice):'لا توجد عروض مطابقة حالياً.';
         copyPitchBtn.style.display=lastAdvice?'inline-flex':'none';
         cards.innerHTML=lastMatches.length?lastMatches.map(function(m,i){return renderOffer(m,true,i);}).join(''):'<div class="empty">No matches found.</div>';
       }finally{btn.disabled=false;btn.textContent='Find Matches';}
