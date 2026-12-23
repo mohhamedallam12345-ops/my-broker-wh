@@ -7,15 +7,18 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
 const SUPABASE_KEY = (process.env.SUPABASE_SECRET_KEY || '').trim();
 const APP_PASSWORD = (process.env.APP_PASSWORD || '').trim();
 
-const CUSTOM_MODELS = (process.env.GEMINI_MODELS || '')
-  .split(',')
-  .map(s => s.trim())
-  .filter(Boolean);
-
+const CUSTOM_MODELS = (process.env.GEMINI_MODELS || '').split(',').map(s => s.trim()).filter(Boolean);
 const MODEL_POOLS = {
   text: [...new Set([...CUSTOM_MODELS, 'gemini-helium', 'gemini-flash-latest', 'gemini-flash-lite-latest'])],
   heavy: [...new Set([...CUSTOM_MODELS, 'gemini-helium', 'gemini-flash-latest', 'gemini-pro-latest'])]
 };
+
+const VALID_AREAS = [
+  'التجمع الخامس', 'القاهرة الجديدة', 'العاصمة الإدارية', 'الشيخ زايد',
+  '6 أكتوبر', 'زايد الجديدة', 'أكتوبر الجديدة', 'مستقبل سيتي',
+  'الساحل الشمالي', 'العين السخنة', 'الشروق', 'العبور',
+  'المعادي', 'مدينة نصر', 'هليوبوليس الجديدة', 'مدينتي', 'أخرى'
+];
 
 const modelCooldownUntil = new Map();
 const deadModels = new Set();
@@ -24,44 +27,48 @@ let modelsDiscovered = false;
 
 const supabase = SUPABASE_URL && SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 
+function cleanBrokerName(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s.replace(/^(خاص|private)\s*:\s*/i, '');
+  s = s.replace(/\s*[&+x\/|–-]\s*(b\.?\s*e?l?m?e?t?r|balmetr|بالمتر|green|جرين|brokers?|sales|team|group|جروب).*$/i, '');
+  s = s.replace(/^(b\.?\s*e?l?m?e?t?r|balmetr|بالمتر|green|جرين)\s*[&+x\/|–-]\s*/i, '');
+  s = s.replace(/\s*(بالمتر|b\.?\s*e?l?metr|balmetr)\s*/ig, ' ');
+  return s.replace(/\s{2,}/g, ' ').replace(/^[\s&+x\/|–-]+|[\s&+x\/|–-]+$/g, '').trim();
+}
+
+function buildMapsUrl(query) {
+  const q = String(query || '').trim();
+  return q ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(q)}` : null;
+}
+
+function extractJsonObject(raw) {
+  if (!raw) return {};
+  const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  try { return JSON.parse(cleaned); } catch {
+    const m = cleaned.match(/\{[\s\S]*\}/);
+    if (m) { try { return JSON.parse(m[0]); } catch {} }
+    return {};
+  }
+}
+
 async function discoverModels() {
   if (modelsDiscovered || !GEMINI_KEY) return;
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${GEMINI_KEY}`);
     if (!res.ok) return;
     const data = await res.json();
-    const excludeRe = /embedding|imagen|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|customtools|2\.0-flash|2\.5-flash/i;
-
+    const excludeRe = /embedding|imagen|image|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|customtools|2\.0-flash|2\.5-flash/i;
     const valid = (data.models || [])
       .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
       .map(m => String(m.name || '').replace(/^models\//, ''))
       .filter(name => name.startsWith('gemini-') && !excludeRe.test(name) && !deadModels.has(name));
 
-    const scoreText = (n) => {
-      if (n === 'gemini-helium') return 1;
-      if (/flash-lite/i.test(n)) return 2;
-      if (/gemini-3.*flash/i.test(n)) return 3;
-      if (/flash-latest/i.test(n)) return 4;
-      if (/flash/i.test(n)) return 5;
-      if (/pro/i.test(n)) return 6;
-      return 7;
-    };
+    const scoreText = n => n === 'gemini-helium' ? 1 : /flash-lite/i.test(n) ? 2 : /gemini-3.*flash/i.test(n) ? 3 : /flash-latest/i.test(n) ? 4 : 5;
+    const scoreHeavy = n => /gemini-3.*flash/i.test(n) ? 1 : n === 'gemini-helium' ? 2 : /flash-latest/i.test(n) ? 3 : /pro/i.test(n) ? 4 : 5;
 
-    const scoreHeavy = (n) => {
-      if (/gemini-3.*flash/i.test(n)) return 1;
-      if (n === 'gemini-helium') return 2;
-      if (/flash-latest/i.test(n)) return 3;
-      if (/gemini-3.*pro/i.test(n)) return 4;
-      if (/pro/i.test(n)) return 5;
-      if (/flash/i.test(n)) return 6;
-      return 7;
-    };
-
-    const textSorted = [...valid].sort((a, b) => scoreText(a) - scoreText(b));
-    const heavySorted = [...valid].sort((a, b) => scoreHeavy(a) - scoreHeavy(b));
-
-    MODEL_POOLS.text = [...new Set([...CUSTOM_MODELS, 'gemini-helium', ...textSorted, 'gemini-flash-latest'])].filter(m => !deadModels.has(m));
-    MODEL_POOLS.heavy = [...new Set([...CUSTOM_MODELS, ...heavySorted, 'gemini-helium', 'gemini-flash-latest'])].filter(m => !deadModels.has(m));
+    MODEL_POOLS.text = [...new Set([...CUSTOM_MODELS, 'gemini-helium', ...[...valid].sort((a, b) => scoreText(a) - scoreText(b)), 'gemini-flash-latest'])].filter(m => !deadModels.has(m));
+    MODEL_POOLS.heavy = [...new Set([...CUSTOM_MODELS, ...[...valid].sort((a, b) => scoreHeavy(a) - scoreHeavy(b)), 'gemini-helium', 'gemini-flash-latest'])].filter(m => !deadModels.has(m));
     modelsDiscovered = true;
   } catch {}
 }
@@ -70,82 +77,46 @@ function getLiveModels(tier = 'text') {
   const pool = (MODEL_POOLS[tier] || MODEL_POOLS.text).filter(m => !deadModels.has(m));
   const fallback = pool.length ? pool : ['gemini-helium'];
   const now = Date.now();
-  const ready = fallback.filter(m => (modelCooldownUntil.get(m) || 0) <= now);
-  const cooling = fallback
-    .filter(m => (modelCooldownUntil.get(m) || 0) > now)
-    .sort((a, b) => (modelCooldownUntil.get(a) || 0) - (modelCooldownUntil.get(b) || 0));
-  return [...ready, ...cooling];
+  return [
+    ...fallback.filter(m => (modelCooldownUntil.get(m) || 0) <= now),
+    ...fallback.filter(m => (modelCooldownUntil.get(m) || 0) > now).sort((a, b) => (modelCooldownUntil.get(a) || 0) - (modelCooldownUntil.get(b) || 0))
+  ];
 }
 
-async function callGeminiWithFallback({ systemPrompt, parts, jsonMode = false, tier = 'text', temperature = 0.1 }) {
-  if (!GEMINI_KEY) throw new Error('GEMINI_API_KEY is missing in Vercel environment.');
+async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = false, tier = 'text', temperature = 0.1 }) {
+  if (!GEMINI_KEY) throw new Error('GEMINI_API_KEY is missing in Vercel.');
   if (!modelsDiscovered) await discoverModels();
-
-  const models = getLiveModels(tier);
   let lastErr = null;
 
-  for (const model of models) {
+  for (const model of getLiveModels(tier)) {
     if (deadModels.has(model)) continue;
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`;
     const generationConfig = { temperature };
-    if (jsonMode) generationConfig.responseMimeType = 'application/json';
+    if (jsonMode && !useSearch) generationConfig.responseMimeType = 'application/json';
+    const body = { contents: [{ role: 'user', parts }], generationConfig };
+    if (systemPrompt) body.system_instruction = { parts: [{ text: systemPrompt }] };
+    if (useSearch) body.tools = [{ google_search: {} }];
 
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: 'user', parts }],
-          generationConfig
-        })
-      });
-
+      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (res.ok) {
         const data = await res.json();
-        const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || (jsonMode ? '{}' : '');
+        const raw = data?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';
         lastUsedModel = model;
-        if (!jsonMode) return raw || null;
-        const cleaned = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-        return JSON.parse(cleaned || '{}');
+        return jsonMode ? extractJsonObject(raw) : (raw || null);
       }
-
       const errText = await res.text();
       lastErr = new Error(`Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 140)}`);
-
-      if (res.status === 404 || /no longer available|not found|not supported/i.test(errText)) {
-        deadModels.add(model);
-        continue;
-      }
-      if (res.status === 429 || res.status === 503 || res.status === 500) {
-        modelCooldownUntil.set(model, Date.now() + 45000);
-        continue;
-      }
+      if (res.status === 404 || /no longer available|not found|not supported/i.test(errText)) { deadModels.add(model); continue; }
+      if (res.status === 429 || res.status === 503 || res.status === 500) { modelCooldownUntil.set(model, Date.now() + 45000); continue; }
+      if (res.status === 400 && useSearch) continue;
       throw lastErr;
     } catch (err) {
       lastErr = err;
-      if (/HTTP 400/.test(err.message)) throw err;
+      if (/HTTP 400/.test(err.message) && !useSearch) throw err;
     }
   }
-  throw lastErr || new Error('All Gemini models are temporarily busy. Please try again in a few seconds.');
-}
-
-async function callGeminiJSON(systemPrompt, parts, tier = 'text') {
-  return callGeminiWithFallback({ systemPrompt, parts, jsonMode: true, tier, temperature: 0.1 });
-}
-
-async function callGeminiText(systemPrompt, userText, tier = 'heavy') {
-  try {
-    return await callGeminiWithFallback({
-      systemPrompt,
-      parts: [{ text: userText }],
-      jsonMode: false,
-      tier,
-      temperature: 0.2
-    });
-  } catch {
-    return null;
-  }
+  throw lastErr || new Error('Gemini models are temporarily busy.');
 }
 
 async function getEmbedding(text) {
@@ -154,187 +125,58 @@ async function getEmbedding(text) {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:embedContent?key=${GEMINI_KEY}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'models/gemini-embedding-001',
-        content: { parts: [{ text }] },
-        outputDimensionality: 768
-      })
+      body: JSON.stringify({ model: 'models/gemini-embedding-001', content: { parts: [{ text }] }, outputDimensionality: 768 })
     });
     if (!res.ok) return null;
     const data = await res.json();
     return data?.embedding?.values || null;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
-const EXTRACTION_PROMPT = `أنت محلل بيانات سوق عقاري مصري متخصص في استخراج العروض من رسائل المطورين العقاريين.
-حوّل الرسالة لـ JSON منظم بدقة صارمة:
+async function lookupEgyptRealEstate({ groupName = '', developerName = '', projectName = '', sampleText = '' }) {
+  const prompt = `ابحث في السوق العقاري المصري (باستخدام Google Search) وحدد البيانات الدقيقة:
+اسم الجروب: ${cleanBrokerName(groupName) || 'غير متوفر'}
+المطور: ${cleanBrokerName(developerName) || 'غير متوفر'}
+المشروع: ${cleanBrokerName(projectName) || 'غير متوفر'}
+مقتطف: ${(sampleText || '').slice(0, 300)}
+
+رد بـ JSON صافي فقط:
 {
-  "action_type": "new_offer | price_update | sold_out | irrelevant",
-  "developer_name": "string | null",
-  "project_name": "string | null",
-  "area": "التجمع الخامس | القاهرة الجديدة | العاصمة الإدارية | الشيخ زايد | 6 أكتوبر | زايد الجديدة | مستقبل سيتي | الساحل الشمالي | العين السخنة | الشروق | العبور | أخرى",
+  "developer_name": "اسم المطور الرسمي بدون Green أو b.elmetr أو بالمتر",
+  "project_name": "اسم المشروع الرسمي أو null",
+  "area": "واحدة فقط من: ${VALID_AREAS.join(' | ')}",
+  "sub_area": "الحي أو المنطقة الدقيقة (R8 / الداون تاون / المستثمرين / بيت الوطن...) أو null",
   "activity_type": "سكني | تجاري | إداري | طبي | فندقي | مختلط",
-  "offers": [
-    {
-      "unit_type": "شقة | فيلا | محل | مكتب | عيادة | شاليه | وحدة فندقية | null",
-      "area_sqm_min": null,
-      "area_sqm_max": null,
-      "total_price_min": null,
-      "down_payment_min": null,
-      "down_payment_pct": null,
-      "installment_years_max": null,
-      "delivery_years": null,
-      "cash_discount_pct": null,
-      "payment_notes": "string | null"
-    }
-  ],
-  "contact_name": "string | null",
-  "contact_phone": "string | null",
-  "summary_for_search": "ملخص في سطرين للموقع والمميزات ونظام السداد"
+  "maps_query": "جملة بحث دقيقة لفتح موقع المشروع على Google Maps بالإنجليزي"
+}`;
+  const info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: true, tier: 'text' });
+  return {
+    developer_name: cleanBrokerName(info?.developer_name || developerName || groupName) || null,
+    project_name: (info?.project_name || '').trim() || null,
+    area: VALID_AREAS.includes(info?.area) ? info.area : null,
+    sub_area: (info?.sub_area || '').trim() || null,
+    activity_type: (info?.activity_type || '').trim() || null,
+    maps_url: info?.maps_query ? buildMapsUrl(info.maps_query) : null
+  };
 }
-قواعد:
-- لو الرسالة دردشة أو تهنئة أو طلب عميل أو وظيفة، خلي action_type = "irrelevant".
-- الأرقام كلها بالجنيه المصري كأرقام صحيحة بدون فواصل (مثلاً 5.5 مليون = 5500000).
-- لو المقدم نسبة والسعر الإجمالي موجود، احسب down_payment_min بالجنيه.
-- ممنوع التخمين؛ أي رقم مش مذكور خليه null.`;
 
-const CLIENT_PITCH_PROMPT = `أنت مستشار عقاري مصري محترف. اكتب رسالة جاهزة باللغة العربية (عامية مهنية راقية ومختصرة) موجهة للعميل مباشرة عشان البروكر ياخدها كوبي ويبعتها على واتساب فوراً، اعتماداً على العروض المتاحة فقط (ممنوع تأليف أي رقم).
-
-التنسيق المطلوب بدقة:
-- جملة افتتاحية قصيرة في سطر واحد تعرض أنسب الخيارات لطلبه.
-- لكل مشروع بلوك واضح ومفصول بسطر فاضي:
+const CLIENT_PITCH_PROMPT = `أنت مستشار عقاري مصري محترف. اكتب رسالة جاهزة بالعربي (عامية مهنية راقية ومختصرة) موجهة للعميل مباشرة عشان البروكر ياخدها كوبي ويبعتها واتساب فوراً، اعتماداً على العروض المتاحة فقط (ممنوع تأليف أي رقم).
+لكل مشروع:
 *اسم المشروع — اسم المطور*
-• المنطقة والنشاط: ...
-• نوع الوحدة والمساحة: ... (اذكرها فقط لو موجودة)
+• الموقع: ... (اذكر المنطقة والحي لو موجود)
+• نوع الوحدة والمساحة: ... (لو موجودة)
 • السعر يبدأ من: ... ج.م (لو موجود)
-• المقدم: ...
-• التقسيط: ...
-• الاستلام / الميزة: ... (لو موجودة)
-- سطر ختامي لطيف يسأله أي اختيار مناسب عشان نبعتله البروشور وخطة السداد بالتفصيل.
-
-قواعد صارمة:
-- ممنوع نهائياً ذكر أرقام تليفونات السيلز أو مسؤولي المطورين أو أسماء الجروبات أو تواريخ التحديث أو تصنيفات المطابقة (لأن الرسالة رايحة للعميل مباشرة).
-- استخدم تنسيق الواتساب النظيف فقط (*للخط العريض*) بدون إيموجيز مبالغ فيها.
-- أي معلومة مش موجودة في البيانات متكتبهاش ومتخمنهاش.`;
-
-function splitWhatsAppExport(rawText) {
-  const lines = rawText.replace(/\r/g, '').split('\n');
-  const msgStart = /^(\[?\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4},?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s?[APMapm]{2})?\]?\s*-\s*[^:]+:\s*)/;
-  const msgs = [];
-  let current = '';
-  let matchedExport = false;
-
-  for (const line of lines) {
-    if (msgStart.test(line)) {
-      matchedExport = true;
-      if (current.trim().length >= 25) msgs.push(current.trim());
-      current = line.replace(msgStart, '');
-    } else {
-      current += '\n' + line;
-    }
-  }
-  if (current.trim().length >= 25) msgs.push(current.trim());
-  if (!matchedExport) return [rawText.trim()].filter(t => t.length >= 20);
-  return msgs.slice(-8);
-}
-
-async function ingestSingleOffer(groupName, cleanText) {
-  const hash = crypto.createHash('sha256').update(cleanText).digest('hex');
-  const thirtyDaysAgo = new Date(Date.now() - 30 * 86400000).toISOString();
-  const { data: dup } = await supabase
-    .from('market_offers')
-    .select('id')
-    .eq('raw_message_hash', hash)
-    .gte('created_at', thirtyDaysAgo)
-    .limit(1);
-
-  if (dup && dup.length > 0) return { saved: 0, note: 'Offer already exists in database.' };
-
-  const jid = 'manual:' + groupName;
-  const { data: src } = await supabase
-    .from('whatsapp_groups')
-    .upsert({ group_jid: jid, group_name: groupName }, { onConflict: 'group_jid' })
-    .select('id, group_name, source_priority')
-    .single();
-
-  const parsed = await callGeminiJSON(
-    EXTRACTION_PROMPT,
-    [{ text: `اسم المصدر: ${groupName}\nنص الرسالة:\n${cleanText}` }],
-    cleanText.length > 2500 ? 'heavy' : 'text'
-  );
-
-  if (!parsed || parsed.action_type === 'irrelevant') {
-    return { saved: 0, note: 'Skipped — message was classified as non-offer chat.' };
-  }
-
-  const projectName = (parsed.project_name || '').trim() || 'غير محدد';
-  const developerName = (parsed.developer_name || '').trim() || groupName || 'غير محدد';
-  const area = (parsed.area || '').trim() || 'أخرى';
-  const activity = (parsed.activity_type || '').trim() || 'مختلط';
-
-  if (parsed.action_type === 'sold_out' && projectName !== 'غير محدد') {
-    await supabase.from('market_offers').update({ status: 'sold_out' }).eq('status', 'active').ilike('project_name', projectName);
-    return { saved: 0, note: `Marked ${projectName} as sold out.` };
-  }
-
-  if (parsed.action_type === 'price_update' && projectName !== 'غير محدد') {
-    const oneHourAgo = new Date(Date.now() - 3600000).toISOString();
-    await supabase
-      .from('market_offers')
-      .update({ status: 'superseded' })
-      .eq('status', 'active')
-      .ilike('project_name', projectName)
-      .eq('activity_type', activity)
-      .lt('source_updated_at', oneHourAgo);
-  }
-
-  const offersList = Array.isArray(parsed.offers) && parsed.offers.length > 0 ? parsed.offers.slice(0, 10) : [{}];
-  const embedding = await getEmbedding(`${developerName} ${projectName} ${area} ${activity} ${parsed.summary_for_search || ''}`);
-
-  let saved = 0;
-  for (const item of offersList) {
-    const { error } = await supabase.from('market_offers').insert({
-      group_id: src?.id || null,
-      developer_name: developerName,
-      project_name: projectName,
-      area,
-      activity_type: activity,
-      unit_type: item.unit_type || null,
-      area_sqm_min: Number(item.area_sqm_min) || null,
-      area_sqm_max: Number(item.area_sqm_max) || null,
-      total_price_min: Number(item.total_price_min) || null,
-      down_payment_min: Number(item.down_payment_min) || null,
-      down_payment_pct: Number(item.down_payment_pct) || null,
-      installment_years_max: Number(item.installment_years_max) || null,
-      delivery_years: item.delivery_years !== null && item.delivery_years !== undefined ? Number(item.delivery_years) : null,
-      cash_discount_pct: Number(item.cash_discount_pct) || null,
-      payment_notes: item.payment_notes || null,
-      summary_for_search: parsed.summary_for_search || null,
-      contact_name: parsed.contact_name || null,
-      contact_phone: parsed.contact_phone || null,
-      status: 'active',
-      source_priority: src?.source_priority || 2,
-      raw_message_hash: hash,
-      raw_excerpt: cleanText.slice(0, 600),
-      embedding,
-      source_updated_at: new Date().toISOString()
-    });
-    if (!error) saved++;
-  }
-  return { saved, note: `Saved ${saved} offer(s) for ${projectName} (${area} | ${activity}).` };
-}
+• المقدم والتقسيط: ...
+• اللوكيشن على الخريطة: رابط maps_url (لو موجود)
+قواعد: ممنوع ذكر أرقام سيلز أو أسماء جروبات. أي معلومة مش موجودة متكتبهاش.`;
 
 const app = express();
 app.use(express.json({ limit: '4mb' }));
-
 app.get(['/health', '/api/health'], (_req, res) => res.status(200).send('OK'));
 
 function requireAuth(req, res, next) {
   if (!APP_PASSWORD) return next();
-  const provided = (req.headers['x-app-password'] || '').trim();
-  if (provided !== APP_PASSWORD) {
+  if ((req.headers['x-app-password'] || '').trim() !== APP_PASSWORD) {
     return res.status(401).json({ error: 'Invalid access password.', needsAuth: true });
   }
   next();
@@ -342,48 +184,176 @@ function requireAuth(req, res, next) {
 
 app.get('/api/status', requireAuth, async (_req, res) => {
   try {
-    if (!supabase) return res.status(500).json({ error: 'Supabase environment variables are missing in Vercel.' });
-    const { count: offersCount } = await supabase.from('market_offers').select('*', { count: 'exact', head: true }).eq('status', 'active');
-    const { count: groupsCount } = await supabase.from('whatsapp_groups').select('*', { count: 'exact', head: true });
-    const { data: recent } = await supabase
-      .from('market_offers')
-      .select('developer_name, project_name, area, activity_type, unit_type, area_sqm_min, area_sqm_max, total_price_min, down_payment_min, down_payment_pct, installment_years_max, delivery_years, cash_discount_pct, payment_notes, summary_for_search, contact_name, contact_phone, source_updated_at')
-      .eq('status', 'active')
-      .order('source_updated_at', { ascending: false })
-      .limit(60);
+    const [{ count: offersCount }, { data: groups }, { data: recent }] = await Promise.all([
+      supabase.from('market_offers').select('*', { count: 'exact', head: true }).eq('status', 'active'),
+      supabase.from('whatsapp_groups').select('id, group_jid, group_name, default_developer, default_project, default_area, default_sub_area, default_activity, maps_url, group_invite_url, profile_learned').order('group_name'),
+      supabase.from('market_offers')
+        .select('id, group_id, group_name, developer_name, project_name, area, location_details, maps_url, activity_type, unit_type, area_sqm_min, area_sqm_max, total_price_min, down_payment_min, down_payment_pct, installment_years_max, delivery_years, cash_discount_pct, payment_notes, summary_for_search, raw_excerpt, contact_name, contact_phone, source_updated_at')
+        .eq('status', 'active')
+        .order('source_updated_at', { ascending: false })
+        .limit(80)
+    ]);
+
+    const groupMap = new Map((groups || []).map(g => [g.id, g]));
+    const enrichedRecent = (recent || []).map(o => {
+      const g = groupMap.get(o.group_id);
+      return {
+        ...o,
+        group_name: o.group_name || g?.group_name || null,
+        group_invite_url: g?.group_invite_url || null,
+        maps_url: o.maps_url || g?.maps_url || null
+      };
+    });
 
     res.json({
       offersCount: offersCount || 0,
-      groupsCount: groupsCount || 0,
+      groupsCount: (groups || []).length,
       activeModel: lastUsedModel,
-      recent: recent || []
+      groups: groups || [],
+      recent: enrichedRecent
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/import', requireAuth, async (req, res) => {
+// حفظ تعديل ملف الجروب يدوياً وتطبيقه فوراً على عروض الجروب ده
+app.post('/api/groups/update', requireAuth, async (req, res) => {
   try {
-    if (!supabase) return res.status(500).json({ error: 'Supabase environment variables are missing in Vercel.' });
-    const groupName = (req.body?.groupName || 'Manual Import').trim();
-    const rawText = (req.body?.rawText || '').trim();
-    if (rawText.length < 20) return res.status(400).json({ error: 'Text is too short. Paste a full offer or upload a .txt export.' });
+    const { id, default_developer, default_project, default_area, default_sub_area, default_activity, maps_url, group_invite_url, applyToOffers } = req.body || {};
+    if (!id) return res.status(400).json({ error: 'Missing group id' });
 
-    const msgs = splitWhatsAppExport(rawText);
-    if (msgs.length === 1) {
-      const clean = msgs[0].replace(/\s+/g, ' ').trim();
-      const result = await ingestSingleOffer(groupName, clean);
-      return res.json({ message: result.note, model: lastUsedModel });
+    const finalMaps = (maps_url || '').trim() || (
+      (default_project || default_developer) && default_area
+        ? buildMapsUrl(`${default_project || ''} ${default_developer || ''} ${default_sub_area || ''} ${default_area} Egypt`)
+        : null
+    );
+
+    const payload = {
+      default_developer: (default_developer || '').trim() || null,
+      default_project: (default_project || '').trim() || null,
+      default_area: (default_area || '').trim() || null,
+      default_sub_area: (default_sub_area || '').trim() || null,
+      default_activity: (default_activity || '').trim() || null,
+      maps_url: finalMaps,
+      group_invite_url: (group_invite_url || '').trim() || null,
+      profile_learned: true
+    };
+
+    const { error } = await supabase.from('whatsapp_groups').update(payload).eq('id', id);
+    if (error) throw error;
+
+    if (applyToOffers) {
+      const offerUpdate = {};
+      if (payload.default_developer) offerUpdate.developer_name = payload.default_developer;
+      if (payload.default_area && payload.default_area !== 'أخرى') {
+        offerUpdate.area = payload.default_area;
+        offerUpdate.location_details = [payload.default_area, payload.default_sub_area].filter(Boolean).join(' — ');
+      }
+      if (payload.default_activity) offerUpdate.activity_type = payload.default_activity;
+      if (payload.maps_url) offerUpdate.maps_url = payload.maps_url;
+      if (Object.keys(offerUpdate).length) {
+        await supabase.from('market_offers').update(offerUpdate).eq('group_id', id).eq('status', 'active');
+      }
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// تصحيح وإثراء الجروبات والعروض القديمة تلقائياً باستخدام Google Search & Maps (دفعات آمنة لسرعة Vercel)
+app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
+  try {
+    let fixedGroups = 0;
+    let fixedOffers = 0;
+
+    // 1) إزالة أي عروض فاضية (صور إنشاءات/مخططات)
+    await supabase.from('market_offers')
+      .delete()
+      .is('total_price_min', null)
+      .is('down_payment_min', null)
+      .is('down_payment_pct', null)
+      .is('installment_years_max', null)
+      .is('cash_discount_pct', null);
+
+    // 2) تعلم 4 جروبات غير متعلمة في الدفعة الواحدة
+    const { data: unlearned } = await supabase
+      .from('whatsapp_groups')
+      .select('id, group_jid, group_name')
+      .or('profile_learned.is.null,profile_learned.eq.false')
+      .like('group_jid', '%@g.us')
+      .limit(4);
+
+    for (const g of unlearned || []) {
+      const learned = await lookupEgyptRealEstate({ groupName: g.group_name });
+      const upd = {
+        default_developer: learned.developer_name,
+        default_project: learned.project_name,
+        default_area: learned.area && learned.area !== 'أخرى' ? learned.area : null,
+        default_sub_area: learned.sub_area,
+        default_activity: learned.activity_type,
+        maps_url: learned.maps_url,
+        profile_learned: true
+      };
+      await supabase.from('whatsapp_groups').update(upd).eq('id', g.id);
+      fixedGroups++;
+
+      // تطبيق بيانات الجروب على العروض الناقصة التابعة له
+      const offerUpd = {};
+      if (upd.default_developer) offerUpd.developer_name = upd.default_developer;
+      if (upd.default_area) {
+        offerUpd.area = upd.default_area;
+        offerUpd.location_details = [upd.default_area, upd.default_sub_area].filter(Boolean).join(' — ');
+      }
+      if (upd.maps_url) offerUpd.maps_url = upd.maps_url;
+      offerUpd.group_name = g.group_name;
+      await supabase.from('market_offers').update(offerUpd).eq('group_id', g.id).eq('area', 'أخرى');
+      if (upd.maps_url) {
+        await supabase.from('market_offers').update({ maps_url: upd.maps_url, group_name: g.group_name }).eq('group_id', g.id).is('maps_url', null);
+      }
     }
 
-    let totalSaved = 0;
-    for (const m of msgs) {
-      const clean = m.replace(/\s+/g, ' ').trim();
-      const r = await ingestSingleOffer(groupName, clean);
-      totalSaved += r.saved || 0;
+    // 3) إثراء 4 عروض لسه area='أخرى' أو maps_url فاضي
+    const { data: needsFix } = await supabase
+      .from('market_offers')
+      .select('id, group_id, group_name, developer_name, project_name, area, activity_type, raw_excerpt, maps_url')
+      .eq('status', 'active')
+      .or('area.eq.أخرى,maps_url.is.null')
+      .limit(4);
+
+    for (const o of needsFix || []) {
+      const cleanDev = cleanBrokerName(o.developer_name);
+      const cleanProj = cleanBrokerName(o.project_name);
+      const loc = await lookupEgyptRealEstate({
+        developerName: cleanDev,
+        projectName: cleanProj !== 'غير محدد' ? cleanProj : '',
+        groupName: o.group_name || '',
+        sampleText: o.raw_excerpt || ''
+      });
+      const newArea = (o.area && o.area !== 'أخرى') ? o.area : (loc.area || 'أخرى');
+      const newDev = loc.developer_name || cleanDev || o.developer_name;
+      const newProj = (cleanProj && cleanProj !== 'غير محدد') ? cleanProj : (loc.project_name || o.project_name);
+      const newMaps = o.maps_url || loc.maps_url || buildMapsUrl(`${newProj} ${newDev} ${newArea !== 'أخرى' ? newArea : ''} Egypt`);
+      const locDet = [newArea !== 'أخرى' ? newArea : null, loc.sub_area].filter(Boolean).join(' — ') || null;
+
+      await supabase.from('market_offers').update({
+        developer_name: newDev,
+        project_name: newProj,
+        area: newArea,
+        location_details: locDet,
+        maps_url: newMaps,
+        activity_type: (o.activity_type === 'مختلط' && loc.activity_type) ? loc.activity_type : o.activity_type
+      }).eq('id', o.id);
+      fixedOffers++;
     }
-    res.json({ message: `Processed ${msgs.length} message(s) and saved ${totalSaved} new offer(s).`, model: lastUsedModel });
+
+    const [{ count: remGroups }, { count: remOffers }] = await Promise.all([
+      supabase.from('whatsapp_groups').select('*', { count: 'exact', head: true }).or('profile_learned.is.null,profile_learned.eq.false').like('group_jid', '%@g.us'),
+      supabase.from('market_offers').select('*', { count: 'exact', head: true }).eq('status', 'active').or('area.eq.أخرى,maps_url.is.null')
+    ]);
+
+    res.json({ fixedGroups, fixedOffers, remainingGroups: remGroups || 0, remainingOffers: remOffers || 0 });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -391,26 +361,24 @@ app.post('/api/import', requireAuth, async (req, res) => {
 
 app.post('/api/match', requireAuth, async (req, res) => {
   try {
-    if (!supabase) return res.status(500).json({ error: 'Supabase environment variables are missing in Vercel.' });
     const query = (req.body?.query || '').trim();
     if (!query) return res.status(400).json({ error: 'Please enter a client request first.' });
 
-    const parsePrompt = `حوّل ريكويست العميل العقاري لـ JSON عشان نبحث في قاعدة البيانات:
+    const parsePrompt = `حوّل ريكويست العميل العقاري لـ JSON للبحث في قاعدة البيانات:
 {
-  "areas": ["من أسماء المناطق: التجمع الخامس، القاهرة الجديدة، العاصمة الإدارية، الشيخ زايد، 6 أكتوبر، زايد الجديدة، مستقبل سيتي، الساحل الشمالي، العين السخنة، الشروق، العبور — أو null لو مش محددة"],
+  "areas": ["من القائمة: ${VALID_AREAS.join('، ')} — أو null لو مش محددة"],
   "activity": "سكني | تجاري | إداري | طبي | فندقي | null",
   "max_down_payment": null,
   "max_total_price": null,
   "min_installment_years": null,
-  "max_delivery_years": null,
-  "semantic_notes": "ملاحظات إضافية للبحث"
+  "max_delivery_years": null
 }
-الأرقام بالجنيه المصري (مثلاً 700 ألف = 700000).`;
+الأرقام بالجنيه المصري (700 ألف = 700000).`;
 
-    const filters = await callGeminiJSON(parsePrompt, [{ text: query }], 'text');
+    const filters = await callGemini({ systemPrompt: parsePrompt, parts: [{ text: query }], jsonMode: true, tier: 'text' });
     const qEmbedding = await getEmbedding(query);
 
-    const { data: matches, error } = await supabase.rpc('match_client_request', {
+    const { data: rawMatches, error } = await supabase.rpc('match_client_request', {
       p_areas: Array.isArray(filters.areas) && filters.areas.length ? filters.areas : null,
       p_activity: filters.activity || null,
       p_max_down_payment: Number(filters.max_down_payment) || null,
@@ -418,39 +386,56 @@ app.post('/api/match', requireAuth, async (req, res) => {
       p_min_installment_years: Number(filters.min_installment_years) || null,
       p_max_delivery_years: filters.max_delivery_years !== null && filters.max_delivery_years !== undefined ? Number(filters.max_delivery_years) : null,
       p_query_embedding: qEmbedding,
-      p_limit: 5
+      p_limit: 6
     });
-
     if (error) throw error;
 
-    let advice = '';
-    if (matches && matches.length > 0) {
-      const sanitizedForClient = matches.map(m => ({
-        project_name: m.project_name,
-        developer_name: m.developer_name,
-        area: m.area,
-        activity_type: m.activity_type,
-        unit_type: m.unit_type,
-        area_sqm_min: m.area_sqm_min,
-        area_sqm_max: m.area_sqm_max,
-        total_price_min: m.total_price_min,
-        down_payment_min: m.down_payment_min,
-        down_payment_pct: m.down_payment_pct,
-        installment_years_max: m.installment_years_max,
-        delivery_years: m.delivery_years,
-        cash_discount_pct: m.cash_discount_pct,
-        payment_notes: m.payment_notes,
-        summary_for_search: m.summary_for_search
-      }));
-      const text = await callGeminiText(
-        CLIENT_PITCH_PROMPT,
-        `طلب العميل: ${query}\n\nالعروض المتاحة:\n${JSON.stringify(sanitizedForClient, null, 2)}`,
-        'heavy'
-      );
-      if (text) advice = text;
+    // دمج تفاصيل اللوكيشن وجوجل مابس واسم الجروب والرسالة الأصلية
+    let matches = rawMatches || [];
+    const ids = matches.map(m => m.id).filter(Boolean);
+    if (ids.length) {
+      const { data: extras } = await supabase
+        .from('market_offers')
+        .select('id, group_id, group_name, location_details, maps_url, raw_excerpt')
+        .in('id', ids);
+      const gIds = [...new Set((extras || []).map(e => e.group_id).filter(Boolean))];
+      const { data: grps } = gIds.length
+        ? await supabase.from('whatsapp_groups').select('id, group_name, group_invite_url, maps_url').in('id', gIds)
+        : { data: [] };
+      const gMap = new Map((grps || []).map(g => [g.id, g]));
+      const eMap = new Map((extras || []).map(e => [e.id, e]));
+      matches = matches.map(m => {
+        const ex = eMap.get(m.id);
+        const g = ex ? gMap.get(ex.group_id) : null;
+        return {
+          ...m,
+          group_name: ex?.group_name || g?.group_name || null,
+          group_invite_url: g?.group_invite_url || null,
+          location_details: ex?.location_details || null,
+          maps_url: ex?.maps_url || g?.maps_url || buildMapsUrl(`${m.project_name} ${m.developer_name} ${m.area} Egypt`),
+          raw_excerpt: ex?.raw_excerpt || null
+        };
+      });
     }
 
-    res.json({ filters, matches: matches || [], advice, model: lastUsedModel });
+    let advice = '';
+    if (matches.length > 0) {
+      const cleanList = matches.map(m => ({
+        project_name: m.project_name, developer_name: m.developer_name, area: m.area,
+        location_details: m.location_details, maps_url: m.maps_url, activity_type: m.activity_type,
+        unit_type: m.unit_type, area_sqm_min: m.area_sqm_min, total_price_min: m.total_price_min,
+        down_payment_min: m.down_payment_min, down_payment_pct: m.down_payment_pct,
+        installment_years_max: m.installment_years_max, delivery_years: m.delivery_years,
+        payment_notes: m.payment_notes
+      }));
+      advice = await callGemini({
+        systemPrompt: CLIENT_PITCH_PROMPT,
+        parts: [{ text: `طلب العميل: ${query}\n\nالعروض المتاحة:\n${JSON.stringify(cleanList, null, 2)}` }],
+        jsonMode: false, tier: 'heavy', temperature: 0.2
+      }) || '';
+    }
+
+    res.json({ filters, matches, advice, model: lastUsedModel });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -462,625 +447,308 @@ app.get('/', (_req, res) => {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
-  <title>Broker Desk — Market Inventory</title>
+  <title>Broker Desk — Smart Inventory</title>
   <style>
-    :root{
-      --bg:#09090b;
-      --surface:#111216;
-      --surface-2:#16181e;
-      --border:#22252d;
-      --border-hover:#323744;
-      --text:#f4f4f5;
-      --text-2:#a1a1aa;
-      --muted:#71717a;
-      --accent:#f4f4f5;
-      --accent-ink:#09090b;
-      --wa-bg:rgba(16,185,129,0.09);
-      --wa-border:rgba(16,185,129,0.28);
-      --wa-text:#34d399;
-      --radius:12px;
-    }
+    :root{--bg:#09090b;--surface:#111216;--s2:#171920;--border:#23262f;--bh:#353a48;--text:#f4f4f5;--t2:#a1a1aa;--muted:#71717a;--map:#60a5fa;--wa:#34d399}
     *{box-sizing:border-box}
-    body{
-      font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
-      background:var(--bg);
-      color:var(--text);
-      margin:0;
-      padding:18px 14px 48px;
-      -webkit-font-smoothing:antialiased;
-    }
-    .wrap{max-width:860px;margin:0 auto}
-    .topbar{
-      display:flex;
-      justify-content:space-between;
-      align-items:flex-end;
-      gap:12px;
-      flex-wrap:wrap;
-      margin-bottom:18px;
-      padding-bottom:14px;
-      border-bottom:1px solid var(--border);
-    }
-    .brand h1{margin:0;font-size:19px;font-weight:600;letter-spacing:-0.02em}
-    .brand p{margin:3px 0 0;font-size:12.5px;color:var(--muted)}
-    .metrics{display:flex;gap:8px;flex-wrap:wrap}
-    .pill{
-      background:var(--surface);
-      border:1px solid var(--border);
-      border-radius:8px;
-      padding:6px 10px;
-      font-size:12px;
-      color:var(--text-2);
-      display:inline-flex;
-      align-items:center;
-      gap:6px;
-    }
-    .pill strong{color:var(--text);font-weight:600}
-    .card{
-      background:var(--surface);
-      border:1px solid var(--border);
-      border-radius:var(--radius);
-      padding:16px;
-      margin-bottom:14px;
-    }
-    .card-head{
-      display:flex;
-      justify-content:space-between;
-      align-items:center;
-      gap:10px;
-      margin-bottom:12px;
-      flex-wrap:wrap;
-    }
-    .card-title{margin:0;font-size:14px;font-weight:600;color:var(--text);letter-spacing:-0.01em}
-    .card-sub{font-size:12px;color:var(--muted)}
-    textarea,input[type=text],input[type=password],select{
-      width:100%;
-      background:#0b0c0f;
-      color:var(--text);
-      border:1px solid var(--border);
-      border-radius:9px;
-      padding:10px 12px;
-      font-size:14px;
-      font-family:inherit;
-      outline:none;
-      transition:border-color .15s;
-    }
-    textarea:focus,input:focus,select:focus{border-color:#454c5e}
-    textarea{min-height:84px;resize:vertical;line-height:1.55}
-    .btn{
-      display:inline-flex;
-      align-items:center;
-      justify-content:center;
-      gap:6px;
-      border-radius:8px;
-      padding:8px 14px;
-      font-size:13px;
-      font-weight:600;
-      cursor:pointer;
-      border:1px solid transparent;
-      transition:opacity .15s,background .15s,border-color .15s;
-      font-family:inherit;
-    }
-    .btn-primary{background:var(--accent);color:var(--accent-ink)}
-    .btn-primary:hover{opacity:.9}
-    .btn-ghost{background:var(--surface-2);color:var(--text);border-color:var(--border)}
-    .btn-ghost:hover{border-color:var(--border-hover)}
-    .btn-sm{padding:5px 10px;font-size:12px;border-radius:7px}
+    body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px 12px 54px}
+    .wrap{max-width:880px;margin:0 auto}
+    .topbar{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;padding-bottom:14px;border-bottom:1px solid var(--border);margin-bottom:14px}
+    h1{margin:0;font-size:19px;font-weight:600}
+    .sub{font-size:12px;color:var(--muted);margin-top:2px}
+    .metrics{display:flex;gap:7px;flex-wrap:wrap}
+    .pill{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:5px 10px;font-size:12px;color:var(--t2)}
+    .pill strong{color:var(--text)}
+    .tabs{display:flex;gap:8px;margin-bottom:14px}
+    .tab{background:var(--surface);border:1px solid var(--border);color:var(--t2);padding:8px 14px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer}
+    .tab.active{background:var(--text);color:var(--bg);border-color:var(--text)}
+    .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:15px;margin-bottom:13px}
+    .head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:11px}
+    .title{margin:0;font-size:14px;font-weight:600}
+    textarea,input,select{width:100%;background:#0b0c0f;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:9px 11px;font-size:13.5px;font-family:inherit;outline:none}
+    textarea:focus,input:focus,select:focus{border-color:#4b5263}
+    textarea{min-height:80px;resize:vertical}
+    .btn{display:inline-flex;align-items:center;gap:5px;border-radius:7px;padding:7px 12px;font-size:12.5px;font-weight:600;cursor:pointer;border:1px solid transparent;text-decoration:none;font-family:inherit}
+    .btn-p{background:var(--text);color:var(--bg)}
+    .btn-g{background:var(--s2);color:var(--text);border-color:var(--border)}
+    .btn-map{background:rgba(59,130,246,.1);color:var(--map);border-color:rgba(59,130,246,.3)}
+    .btn-wa{background:rgba(16,185,129,.1);color:var(--wa);border-color:rgba(16,185,129,.3)}
+    .btn-sm{padding:5px 9px;font-size:11.5px}
     .btn:disabled{opacity:.45;cursor:wait}
-    .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-    .row-between{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
-    .pitch-box{
-      background:#0b0c0f;
-      border:1px solid var(--border);
-      border-radius:10px;
-      padding:14px 16px;
-      direction:rtl;
-      text-align:right;
-      white-space:pre-wrap;
-      line-height:1.85;
-      font-size:14.5px;
-      color:#eceef2;
-    }
-    .offer-list{display:flex;flex-direction:column;gap:10px}
-    .offer-card{
-      background:#0c0d10;
-      border:1px solid var(--border);
-      border-radius:10px;
-      padding:13px 14px;
-      transition:border-color .15s;
-    }
-    .offer-card:hover{border-color:var(--border-hover)}
-    .offer-top{
-      display:flex;
-      justify-content:space-between;
-      align-items:flex-start;
-      gap:10px;
-      direction:rtl;
-      text-align:right;
-      margin-bottom:10px;
-    }
-    .offer-name{font-size:15px;font-weight:600;color:var(--text);line-height:1.4}
-    .offer-dev{font-size:12.5px;color:var(--text-2);margin-top:2px}
+    .pitch{background:#0b0c0f;border:1px solid var(--border);border-radius:9px;padding:13px;direction:rtl;text-align:right;white-space:pre-wrap;line-height:1.8;font-size:14px}
+    .list{display:flex;flex-direction:column;gap:10px}
+    .offer{background:#0c0d10;border:1px solid var(--border);border-radius:10px;padding:13px}
+    .otop{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;direction:rtl;text-align:right;margin-bottom:9px}
+    .oname{font-size:15px;font-weight:600}
+    .odev{font-size:12.5px;color:var(--t2);margin-top:2px}
     .tags{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}
-    .tag{
-      font-size:11.5px;
-      padding:3px 8px;
-      border-radius:6px;
-      background:var(--surface-2);
-      border:1px solid var(--border);
-      color:var(--text-2);
-      white-space:nowrap;
-    }
-    .tag-tier{color:#93c5fd;border-color:rgba(59,130,246,0.28);background:rgba(59,130,246,0.08)}
-    .specs{
-      display:grid;
-      grid-template-columns:repeat(auto-fit,minmax(125px,1fr));
-      gap:8px;
-      padding:10px 0;
-      border-top:1px solid #1b1e25;
-      border-bottom:1px solid #1b1e25;
-    }
-    .spec-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.03em;margin-bottom:2px}
-    .spec-val{font-size:13px;font-weight:600;color:var(--text)}
-    .offer-notes{
-      direction:rtl;
-      text-align:right;
-      font-size:13px;
-      color:var(--text-2);
-      line-height:1.65;
-      margin-top:9px;
-    }
-    .offer-foot{
-      display:flex;
-      justify-content:space-between;
-      align-items:center;
-      gap:8px;
-      flex-wrap:wrap;
-      margin-top:11px;
-    }
-    .wa-link{
-      display:inline-flex;
-      align-items:center;
-      gap:6px;
-      padding:5px 10px;
-      border-radius:7px;
-      background:var(--wa-bg);
-      border:1px solid var(--wa-border);
-      color:var(--wa-text);
-      text-decoration:none;
-      font-size:12px;
-      font-weight:600;
-      transition:background .15s;
-    }
-    .wa-link:hover{background:rgba(16,185,129,0.16)}
-    .meta-time{font-size:11.5px;color:var(--muted)}
-    .filters{
-      display:grid;
-      grid-template-columns:1fr 170px;
-      gap:8px;
-      margin-bottom:12px;
-    }
-    @media (max-width:560px){
-      .filters{grid-template-columns:1fr}
-      .specs{grid-template-columns:repeat(2,1fr)}
-    }
-    .empty{font-size:13px;color:var(--muted);padding:14px 0;text-align:center}
-    details summary{
-      cursor:pointer;
-      font-size:13.5px;
-      font-weight:600;
-      color:var(--text-2);
-      list-style:none;
-      display:flex;
-      justify-content:space-between;
-      align-items:center;
-    }
-    details summary::-webkit-details-marker{display:none}
-    details[open] summary{color:var(--text);margin-bottom:12px}
-    .auth-wrap{max-width:380px;margin:70px auto}
-    .err{color:#f87171;font-size:12.5px;margin-top:8px}
-    .ok{color:var(--wa-text);font-size:12.5px;margin-top:8px}
-    .file-label{
-      font-size:12px;
-      color:var(--text-2);
-      border:1px dashed var(--border-hover);
-      border-radius:8px;
-      padding:7px 11px;
-      cursor:pointer;
-    }
-    .file-label input{display:none}
+    .tag{font-size:11px;padding:3px 7px;border-radius:6px;background:var(--s2);border:1px solid var(--border);color:var(--t2)}
+    .tag-grp{color:#e4e4e7;border-color:#353a48}
+    .specs{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:9px 0;border-top:1px solid #1b1e25;border-bottom:1px solid #1b1e25}
+    .sl{font-size:10.5px;color:var(--muted);text-transform:uppercase}
+    .sv{font-size:13px;font-weight:600;margin-top:2px}
+    .notes{direction:rtl;text-align:right;font-size:12.5px;color:var(--t2);line-height:1.6;margin-top:8px}
+    .rawbox{display:none;margin-top:9px;background:#09090b;border:1px dashed var(--bh);border-radius:8px;padding:10px;direction:rtl;text-align:right;font-size:12.5px;color:#d4d4d8;white-space:pre-wrap;line-height:1.65}
+    .foot{display:flex;justify-content:space-between;align-items:center;gap:7px;flex-wrap:wrap;margin-top:10px}
+    .row{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+    .filters{display:grid;grid-template-columns:1fr 150px 130px;gap:8px;margin-bottom:11px}
+    .ggrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:7px;margin-top:8px}
+    .empty{text-align:center;color:var(--muted);font-size:13px;padding:14px 0}
+    @media(max-width:600px){.specs{grid-template-columns:repeat(2,1fr)}.filters{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
   <div class="wrap">
-    <div class="card auth-wrap" id="authBox" style="display:none">
-      <div class="card-title" style="font-size:16px;margin-bottom:4px">Broker Desk</div>
-      <div class="card-sub" style="margin-bottom:14px">Enter your access password to continue.</div>
+    <div class="card" id="authBox" style="display:none;max-width:360px;margin:70px auto">
+      <div class="title" style="font-size:16px;margin-bottom:6px">Broker Desk</div>
+      <div class="sub" style="margin-bottom:12px">Enter access password</div>
       <input type="password" id="pwdInput" placeholder="Password" onkeydown="if(event.key==='Enter')savePwd()" />
-      <div style="margin-top:10px">
-        <button class="btn btn-primary" style="width:100%" onclick="savePwd()">Sign In</button>
-      </div>
-      <div id="authErr" class="err"></div>
+      <button class="btn btn-p" style="width:100%;margin-top:10px;justify-content:center" onclick="savePwd()">Sign In</button>
+      <div id="authErr" style="color:#f87171;font-size:12px;margin-top:8px"></div>
     </div>
 
     <div id="mainApp" style="display:none">
       <div class="topbar">
-        <div class="brand">
+        <div>
           <h1>Broker Desk</h1>
-          <p>Live Market Inventory &amp; Client Matcher</p>
+          <div class="sub">Group Memory · Google Maps Locations · Client Pitch</div>
         </div>
         <div class="metrics">
-          <div class="pill">Active Offers <strong id="oc">0</strong></div>
-          <div class="pill">Sources <strong id="gc">0</strong></div>
+          <div class="pill">Offers <strong id="oc">0</strong></div>
+          <div class="pill">Groups <strong id="gc">0</strong></div>
           <div class="pill">Model <strong id="md">-</strong></div>
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Client Request</h2>
-          <span class="card-sub">Arabic or English query</span>
-        </div>
-        <textarea id="q" placeholder="e.g. Admin unit in New Cairo or Sheikh Zayed, 600k down payment, 8 years installments..."></textarea>
-        <div class="row-between" style="margin-top:10px">
-          <span class="card-sub" id="matchErr" style="color:#f87171"></span>
-          <button class="btn btn-primary" id="btn" onclick="searchOffers()">Find Matches</button>
-        </div>
+      <div class="tabs">
+        <button class="tab active" id="tabInv" onclick="switchTab('inv')">Matcher &amp; Inventory</button>
+        <button class="tab" id="tabGrp" onclick="switchTab('grp')">Groups Memory &amp; Fixer</button>
       </div>
 
-      <div class="card" id="resBox" style="display:none">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">Client-Ready Pitch</h2>
-            <div class="card-sub">Formatted in Arabic for direct WhatsApp forwarding (no internal contacts)</div>
+      <div id="viewInv">
+        <div class="card">
+          <div class="head"><h2 class="title">Client Request</h2><span class="sub" id="matchErr" style="color:#f87171"></span></div>
+          <textarea id="q" placeholder="e.g. Residential apartment in New Capital, 400k down payment, 10 years installments..."></textarea>
+          <div class="foot" style="justify-content:flex-end"><button class="btn btn-p" id="btn" onclick="searchOffers()">Find Matches</button></div>
+        </div>
+
+        <div class="card" id="resBox" style="display:none">
+          <div class="head">
+            <div><h2 class="title">Client-Ready Pitch</h2><div class="sub">Arabic WhatsApp message with Maps links (zero internal contacts)</div></div>
+            <button class="btn btn-g btn-sm" id="copyPitchBtn" onclick="copyText(lastAdvice,this)">Copy Pitch</button>
           </div>
-          <button class="btn btn-ghost btn-sm" id="copyPitchBtn" onclick="copyPitch(this)">Copy Pitch</button>
+          <div class="pitch" id="advice"></div>
+          <div class="head" style="margin-top:14px"><h2 class="title">Matched Offers</h2></div>
+          <div id="cards" class="list"></div>
         </div>
-        <div class="pitch-box" id="advice"></div>
 
-        <div class="card-head" style="margin-top:16px;margin-bottom:10px">
-          <h2 class="card-title">Matched Offers</h2>
-          <span class="card-sub">Click sender number to open WhatsApp</span>
-        </div>
-        <div id="cards" class="offer-list"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Recent Inventory</h2>
-          <span class="card-sub" id="shownCount"></span>
-        </div>
-        <div class="filters">
-          <input type="text" id="filterInput" placeholder="Search project, developer, area, unit type..." oninput="renderRecent()" />
-          <select id="areaFilter" onchange="renderRecent()">
-            <option value="">All Areas</option>
-          </select>
-        </div>
-        <div id="recent" class="offer-list">
-          <div class="empty">No offers synced yet.</div>
-        </div>
-      </div>
-
-      <div class="card">
-        <details>
-          <summary>
-            <span>Manual Import / WhatsApp Export</span>
-            <span class="card-sub">Paste text or .txt</span>
-          </summary>
-          <input type="text" id="gName" placeholder="Source or developer name (optional)" style="margin-bottom:8px" />
-          <textarea id="manualText" placeholder="Paste offer text or load a WhatsApp .txt export..."></textarea>
-          <div class="row-between" style="margin-top:10px">
-            <label class="file-label">
-              Load .txt file
-              <input type="file" id="chatFile" accept=".txt" onchange="loadTxtFile(this)" />
-            </label>
-            <button class="btn btn-primary" id="impBtn" onclick="importOffers()">Analyze &amp; Save</button>
+        <div class="card">
+          <div class="head"><h2 class="title">Recent Inventory</h2><span class="sub" id="shownCount"></span></div>
+          <div class="filters">
+            <input type="text" id="filterInput" placeholder="Search project, developer, group, area..." oninput="renderRecent()" />
+            <select id="areaFilter" onchange="renderRecent()"><option value="">All Areas</option></select>
+            <select id="actFilter" onchange="renderRecent()"><option value="">All Activities</option><option>سكني</option><option>تجاري</option><option>إداري</option><option>طبي</option><option>فندقي</option><option>مختلط</option></select>
           </div>
-          <div id="impMsg" class="ok"></div>
-        </details>
+          <div id="recent" class="list"><div class="empty">Loading...</div></div>
+        </div>
+      </div>
+
+      <div id="viewGrp" style="display:none">
+        <div class="card">
+          <div class="head">
+            <div>
+              <h2 class="title">Auto-Fix Old Offers &amp; Learn Groups</h2>
+              <div class="sub">Uses Google Search + Maps to clean "&amp; Green / b.elmetr", replace "أخرى", and add Maps pins.</div>
+            </div>
+            <button class="btn btn-p" id="fixBtn" onclick="runEnrichLoop()">Auto-Fix All Now</button>
+          </div>
+          <div id="fixLog" class="sub" style="color:#34d399"></div>
+        </div>
+
+        <div class="card">
+          <div class="head"><h2 class="title">WhatsApp Groups Memory</h2><span class="sub">Teach the AI each group's default Developer, Area, Activity &amp; Invite Link</span></div>
+          <input type="text" id="grpSearch" placeholder="Filter groups..." oninput="renderGroups()" style="margin-bottom:10px" />
+          <div id="grpList" class="list"></div>
+        </div>
       </div>
     </div>
   </div>
   <script>
-    var allRecent = [];
-    var lastMatches = [];
-    var lastAdvice = '';
+    var allRecent=[], allGroups=[], lastMatches=[], lastAdvice='';
+    var AREAS = ${JSON.stringify(VALID_AREAS)};
+    var ACTS = ['سكني','تجاري','إداري','طبي','فندقي','مختلط'];
 
-    function esc(s){
-      return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
-        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
-      });
+    function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+    function getPwd(){return localStorage.getItem('broker_pwd')||'';}
+    function authHeaders(){return {'Content-Type':'application/json','x-app-password':getPwd()};}
+    function switchTab(t){
+      viewInv.style.display=t==='inv'?'block':'none';
+      viewGrp.style.display=t==='grp'?'block':'none';
+      tabInv.className='tab'+(t==='inv'?' active':'');
+      tabGrp.className='tab'+(t==='grp'?' active':'');
     }
-    function getPwd(){ return localStorage.getItem('broker_pwd') || ''; }
-    function authHeaders(){ return {'Content-Type':'application/json','x-app-password':getPwd()}; }
-
-    function waNum(p){
-      var d = String(p || '').replace(/\\D/g, '');
-      if (!d) return '';
-      if (d.indexOf('00') === 0) d = d.slice(2);
-      if (d.indexOf('01') === 0 && d.length === 11) return '2' + d;
-      if (d.indexOf('1') === 0 && d.length === 10) return '20' + d;
-      return d;
-    }
-
     function fmtEgp(n){
-      if (!n) return '-';
-      var num = Number(n);
-      if (!num) return '-';
-      if (num >= 1000000) return (num / 1000000).toFixed(num % 1000000 === 0 ? 0 : 2) + 'M EGP';
-      if (num >= 1000) return Math.round(num / 1000).toLocaleString('en-US') + 'K EGP';
-      return num.toLocaleString('en-US') + ' EGP';
+      var v=Number(n); if(!v) return '-';
+      if(v>=1000000) return (v/1000000).toFixed(v%1000000===0?0:2)+'M';
+      if(v>=1000) return Math.round(v/1000)+'K';
+      return v.toLocaleString('en-US');
     }
-
-    function fmtArNum(n){
-      return Number(n).toLocaleString('en-US');
-    }
-
     function fmtDate(iso){
-      if (!iso) return '';
-      var d = new Date(iso);
-      if (isNaN(d.getTime())) return '';
-      return d.toLocaleDateString('en-GB', {day:'2-digit', month:'short'}) + ' · ' + d.toLocaleTimeString('en-US', {hour:'2-digit', minute:'2-digit'});
+      if(!iso)return '';
+      var d=new Date(iso);
+      return d.toLocaleDateString('en-GB',{day:'2-digit',month:'short'})+' · '+d.toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
     }
-
-    function copyToClipboard(text, btn){
+    function copyText(txt, btn){
+      if(!txt)return;
       function done(){
-        if (!btn) return;
-        var orig = btn.getAttribute('data-label') || btn.textContent;
-        btn.setAttribute('data-label', orig);
-        btn.textContent = 'Copied';
-        setTimeout(function(){ btn.textContent = orig; }, 1600);
+        if(!btn)return;
+        var orig=btn.getAttribute('data-o')||btn.textContent;
+        btn.setAttribute('data-o',orig); btn.textContent='Copied';
+        setTimeout(function(){btn.textContent=orig;},1500);
       }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done).catch(fallbackCopy);
-      } else {
-        fallbackCopy();
-      }
-      function fallbackCopy(){
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        try { document.execCommand('copy'); done(); } catch(e){}
-        document.body.removeChild(ta);
-      }
+      if(navigator.clipboard) navigator.clipboard.writeText(txt).then(done);
+      else{var ta=document.createElement('textarea');ta.value=txt;document.body.appendChild(ta);ta.select();document.execCommand('copy');document.body.removeChild(ta);done();}
     }
-
+    function getSearchSnippet(o){
+      var raw=(o.raw_excerpt||'').replace(/\\s+/g,' ').trim();
+      if(!raw) return (o.project_name||'')+' '+(o.developer_name||'');
+      var words=raw.split(' ').filter(function(w){return w.length>2;}).slice(0,6);
+      return words.join(' ');
+    }
     function buildClientCopy(o){
-      var lines = [];
-      var proj = (o.project_name && o.project_name !== 'غير محدد') ? o.project_name : '';
-      var dev = (o.developer_name && o.developer_name !== 'غير محدد') ? o.developer_name : '';
-      var header = proj && dev && proj !== dev ? (proj + ' — ' + dev) : (proj || dev || 'عرض عقاري');
-      lines.push('*' + header + '*');
-
-      var loc = [o.area, o.activity_type, o.unit_type].filter(function(x){ return x && x !== 'أخرى'; }).join(' | ');
-      if (loc) lines.push('• الموقع والنوع: ' + loc);
-
-      if (o.area_sqm_min || o.area_sqm_max) {
-        var sqm = (o.area_sqm_min && o.area_sqm_max && o.area_sqm_min !== o.area_sqm_max)
-          ? ('من ' + o.area_sqm_min + ' إلى ' + o.area_sqm_max + ' م²')
-          : ((o.area_sqm_min || o.area_sqm_max) + ' م²');
-        lines.push('• المساحة: ' + sqm);
+      var lines=[];
+      var h=(o.project_name&&o.project_name!=='غير محدد')?(o.project_name+(o.developer_name&&o.developer_name!==o.project_name?' — '+o.developer_name:'')):(o.developer_name||'عرض عقاري');
+      lines.push('*'+h+'*');
+      var loc=o.location_details||[o.area,o.activity_type,o.unit_type].filter(Boolean).join(' | ');
+      if(loc) lines.push('• الموقع والنشاط: '+loc+(o.activity_type&&loc.indexOf(o.activity_type)===-1?' | '+o.activity_type:''));
+      if(o.area_sqm_min) lines.push('• المساحة: '+o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?' – '+o.area_sqm_max:'')+' م²');
+      if(o.total_price_min) lines.push('• السعر يبدأ من: '+Number(o.total_price_min).toLocaleString('en-US')+' ج.م');
+      if(o.down_payment_pct||o.down_payment_min){
+        var dp=[]; if(o.down_payment_pct)dp.push(o.down_payment_pct+'%'); if(o.down_payment_min)dp.push(Number(o.down_payment_min).toLocaleString('en-US')+' ج.م');
+        lines.push('• المقدم: '+dp.join(' — '));
       }
-      if (o.total_price_min) {
-        lines.push('• السعر يبدأ من: ' + fmtArNum(o.total_price_min) + ' ج.م');
-      }
-      if (o.down_payment_min || o.down_payment_pct) {
-        var dp = [];
-        if (o.down_payment_pct) dp.push(o.down_payment_pct + '%');
-        if (o.down_payment_min) dp.push(fmtArNum(o.down_payment_min) + ' ج.م');
-        lines.push('• المقدم: ' + dp.join(' — '));
-      }
-      if (o.installment_years_max) {
-        lines.push('• التقسيط: حتى ' + o.installment_years_max + ' سنوات');
-      }
-      if (o.delivery_years !== null && o.delivery_years !== undefined && o.delivery_years !== '') {
-        lines.push('• الاستلام: ' + (Number(o.delivery_years) === 0 ? 'فوري' : 'خلال ' + o.delivery_years + ' سنوات'));
-      }
-      if (o.cash_discount_pct) {
-        lines.push('• خصم الكاش: ' + o.cash_discount_pct + '%');
-      }
-      if (o.payment_notes) {
-        lines.push('• نظام السداد: ' + o.payment_notes);
-      }
-      if (o.summary_for_search) {
-        lines.push('\\n' + o.summary_for_search);
-      }
+      if(o.installment_years_max) lines.push('• التقسيط: حتى '+o.installment_years_max+' سنوات');
+      if(o.delivery_years!=null&&o.delivery_years!=='') lines.push('• الاستلام: '+(Number(o.delivery_years)===0?'فوري':'خلال '+o.delivery_years+' سنوات'));
+      if(o.payment_notes) lines.push('• نظام السداد: '+o.payment_notes);
+      if(o.maps_url) lines.push('• اللوكيشن على الخريطة: '+o.maps_url);
       return lines.join('\\n');
     }
-
-    function copyOffer(source, idx, btn){
-      var list = source === 'match' ? lastMatches : allRecent;
-      var item = list[idx];
-      if (!item) return;
-      copyToClipboard(buildClientCopy(item), btn);
+    function toggleRaw(id){var el=document.getElementById(id); if(el) el.style.display=el.style.display==='block'?'none':'block';}
+    function copyFromList(isMatch, idx, mode, btn){
+      var item=(isMatch?lastMatches:allRecent)[idx]; if(!item)return;
+      copyText(mode==='find'?getSearchSnippet(item):buildClientCopy(item), btn);
     }
-
-    function copyPitch(btn){
-      if (!lastAdvice) return;
-      copyToClipboard(lastAdvice, btn);
+    function renderOffer(o, isMatch, idx){
+      var rid=(isMatch?'m':'r')+'_raw_'+idx;
+      var dp=o.down_payment_pct&&o.down_payment_min?(o.down_payment_pct+'% ('+fmtEgp(o.down_payment_min)+')'):o.down_payment_min?fmtEgp(o.down_payment_min):o.down_payment_pct?o.down_payment_pct+'%':'-';
+      var sqm=o.area_sqm_min?(o.area_sqm_min+(o.area_sqm_max&&o.area_sqm_max!==o.area_sqm_min?'–'+o.area_sqm_max:'')+' sqm'):'-';
+      var locLabel=o.location_details||o.area||'أخرى';
+      var mapsBtn=o.maps_url?'<a class="btn btn-map btn-sm" target="_blank" rel="noopener" href="'+esc(o.maps_url)+'">Google Maps</a>':'';
+      var grpLink=o.group_invite_url?'<a class="btn btn-wa btn-sm" target="_blank" rel="noopener" href="'+esc(o.group_invite_url)+'">Open Group</a>':'';
+      return '<div class="offer">'
+        +'<div class="otop"><div><div class="oname">'+esc(o.project_name||'غير محدد')+'</div><div class="odev">'+esc(o.developer_name||'')+(o.group_name?' · جروب: '+esc(o.group_name):'')+'</div></div>'
+        +'<div class="tags"><span class="tag tag-grp">'+esc(locLabel)+'</span>'+(o.activity_type?'<span class="tag">'+esc(o.activity_type)+'</span>':'')+(o.unit_type?'<span class="tag">'+esc(o.unit_type)+'</span>':'')+'</div></div>'
+        +'<div class="specs"><div><div class="sl">Price</div><div class="sv">'+esc(fmtEgp(o.total_price_min))+'</div></div><div><div class="sl">Down Payment</div><div class="sv">'+esc(dp)+'</div></div><div><div class="sl">Installments</div><div class="sv">'+(o.installment_years_max?o.installment_years_max+' yrs':'-')+'</div></div><div><div class="sl">Area</div><div class="sv">'+esc(sqm)+'</div></div></div>'
+        +(o.payment_notes||o.summary_for_search?'<div class="notes">'+esc(o.payment_notes||o.summary_for_search)+'</div>':'')
+        +'<div class="rawbox" id="'+rid+'"><b>الرسالة الأصلية في جروب ('+esc(o.group_name||'غير معروف')+')'+(o.contact_name?' — '+esc(o.contact_name):'')+':</b>\\n'+esc(o.raw_excerpt||'غير متوفرة')+'</div>'
+        +'<div class="foot"><div class="row">'+mapsBtn+grpLink+'<button class="btn btn-g btn-sm" onclick="toggleRaw(\\''+rid+'\\')">Original Msg</button><button class="btn btn-g btn-sm" onclick="copyFromList('+(isMatch?1:0)+','+idx+',\\'find\\',this)">Find in WhatsApp</button><span class="sub">'+esc(fmtDate(o.source_updated_at))+'</span></div>'
+        +'<button class="btn btn-p btn-sm" onclick="copyFromList('+(isMatch?1:0)+','+idx+',\\'client\\',this)">Copy for Client</button></div>'
+      +'</div>';
     }
-
-    function renderOfferCard(o, source, idx){
-      var sqm = '-';
-      if (o.area_sqm_min && o.area_sqm_max && o.area_sqm_min !== o.area_sqm_max) sqm = o.area_sqm_min + '–' + o.area_sqm_max + ' sqm';
-      else if (o.area_sqm_min || o.area_sqm_max) sqm = (o.area_sqm_min || o.area_sqm_max) + ' sqm';
-
-      var dp = '-';
-      if (o.down_payment_pct && o.down_payment_min) dp = o.down_payment_pct + '% (' + fmtEgp(o.down_payment_min) + ')';
-      else if (o.down_payment_min) dp = fmtEgp(o.down_payment_min);
-      else if (o.down_payment_pct) dp = o.down_payment_pct + '%';
-
-      var inst = o.installment_years_max ? (o.installment_years_max + ' yrs') : '-';
-      var deliv = (o.delivery_years !== null && o.delivery_years !== undefined && o.delivery_years !== '')
-        ? (Number(o.delivery_years) === 0 ? 'Ready' : o.delivery_years + ' yrs')
-        : '-';
-
-      var waBadge = '';
-      if (o.contact_phone) {
-        var wn = waNum(o.contact_phone);
-        var label = (o.contact_name ? esc(o.contact_name) + ' · ' : '') + esc(o.contact_phone);
-        waBadge = '<a class="wa-link" target="_blank" rel="noopener" href="https://wa.me/' + esc(wn) + '">WhatsApp · ' + label + '</a>';
-      } else if (o.contact_name) {
-        waBadge = '<span class="meta-time">Sender: ' + esc(o.contact_name) + '</span>';
-      }
-
-      var tierTag = o.match_tier ? '<span class="tag tag-tier">' + esc(o.match_tier) + '</span>' : '';
-      var notes = o.payment_notes || o.summary_for_search || '';
-
-      return '<div class="offer-card">'
-        + '<div class="offer-top">'
-          + '<div>'
-            + '<div class="offer-name">' + esc(o.project_name || 'غير محدد') + '</div>'
-            + '<div class="offer-dev">' + esc(o.developer_name || '') + '</div>'
-          + '</div>'
-          + '<div class="tags">'
-            + tierTag
-            + (o.area ? '<span class="tag">' + esc(o.area) + '</span>' : '')
-            + (o.activity_type ? '<span class="tag">' + esc(o.activity_type) + '</span>' : '')
-            + (o.unit_type ? '<span class="tag">' + esc(o.unit_type) + '</span>' : '')
-          + '</div>'
-        + '</div>'
-        + '<div class="specs">'
-          + '<div><div class="spec-label">Starting Price</div><div class="spec-val">' + esc(fmtEgp(o.total_price_min)) + '</div></div>'
-          + '<div><div class="spec-label">Down Payment</div><div class="spec-val">' + esc(dp) + '</div></div>'
-          + '<div><div class="spec-label">Installments</div><div class="spec-val">' + esc(inst) + '</div></div>'
-          + '<div><div class="spec-label">Area / Delivery</div><div class="spec-val">' + esc(sqm + (deliv !== '-' ? ' · ' + deliv : '')) + '</div></div>'
-        + '</div>'
-        + (notes ? '<div class="offer-notes">' + esc(notes) + '</div>' : '')
-        + '<div class="offer-foot">'
-          + '<div class="row">' + waBadge + '<span class="meta-time">' + esc(fmtDate(o.source_updated_at)) + '</span></div>'
-          + '<button class="btn btn-ghost btn-sm" onclick="copyOffer(\\'' + source + '\\',' + idx + ',this)">Copy for Client</button>'
-        + '</div>'
-      + '</div>';
-    }
-
-    function showAuth(msg){
-      document.getElementById('mainApp').style.display = 'none';
-      document.getElementById('authBox').style.display = 'block';
-      document.getElementById('authErr').textContent = msg || '';
-    }
-
-    async function savePwd(){
-      var v = document.getElementById('pwdInput').value.trim();
-      localStorage.setItem('broker_pwd', v);
-      await refreshStatus(true);
-    }
-
-    function loadTxtFile(input){
-      var file = input.files && input.files[0];
-      if (!file) return;
-      var reader = new FileReader();
-      reader.onload = function(e){
-        document.getElementById('manualText').value = e.target.result || '';
-        if (!document.getElementById('gName').value) {
-          document.getElementById('gName').value = file.name.replace(/\\.txt$/i, '');
-        }
-      };
-      reader.readAsText(file);
-    }
-
-    function syncAreaFilter(){
-      var sel = document.getElementById('areaFilter');
-      var cur = sel.value;
-      var areas = {};
-      allRecent.forEach(function(o){ if (o.area) areas[o.area] = true; });
-      var list = Object.keys(areas).sort();
-      sel.innerHTML = '<option value="">All Areas</option>' + list.map(function(a){
-        return '<option value="' + esc(a) + '"' + (a === cur ? ' selected' : '') + '>' + esc(a) + '</option>';
-      }).join('');
-    }
-
     function renderRecent(){
-      var term = (document.getElementById('filterInput').value || '').trim().toLowerCase();
-      var areaVal = document.getElementById('areaFilter').value;
-      var matchedIndices = [];
-      allRecent.forEach(function(o, i){
-        if (areaVal && o.area !== areaVal) return;
-        if (term) {
-          var hay = ((o.project_name || '') + ' ' + (o.developer_name || '') + ' ' + (o.area || '') + ' ' + (o.activity_type || '') + ' ' + (o.unit_type || '') + ' ' + (o.contact_name || '')).toLowerCase();
-          if (hay.indexOf(term) === -1) return;
-        }
-        matchedIndices.push(i);
+      var term=(filterInput.value||'').trim().toLowerCase(), av=areaFilter.value, act=actFilter.value, idxs=[];
+      allRecent.forEach(function(o,i){
+        if(av&&o.area!==av)return;
+        if(act&&o.activity_type!==act)return;
+        if(term&&((o.project_name||'')+' '+(o.developer_name||'')+' '+(o.group_name||'')+' '+(o.location_details||'')+' '+(o.area||'')).toLowerCase().indexOf(term)===-1)return;
+        idxs.push(i);
       });
-
-      document.getElementById('shownCount').textContent = matchedIndices.length + ' shown';
-      var box = document.getElementById('recent');
-      if (!matchedIndices.length) {
-        box.innerHTML = '<div class="empty">No matching offers found.</div>';
-        return;
-      }
-      box.innerHTML = matchedIndices.map(function(i){
-        return renderOfferCard(allRecent[i], 'recent', i);
-      }).join('');
+      shownCount.textContent=idxs.length+' offers';
+      recent.innerHTML=idxs.length?idxs.map(function(i){return renderOffer(allRecent[i],false,i);}).join(''):'<div class="empty">No matching offers.</div>';
     }
-
-    async function importOffers(){
-      var rawText = document.getElementById('manualText').value.trim();
-      var groupName = document.getElementById('gName').value.trim();
-      if (!rawText) return;
-      var btn = document.getElementById('impBtn');
-      btn.disabled = true; btn.textContent = 'Analyzing...';
-      document.getElementById('impMsg').textContent = '';
-      try {
-        var r = await fetch('/api/import', {method:'POST', headers:authHeaders(), body:JSON.stringify({groupName:groupName, rawText:rawText})});
-        if (r.status === 401) return showAuth('Invalid access password.');
-        var d = await r.json();
-        var el = document.getElementById('impMsg');
-        el.className = d.error ? 'err' : 'ok';
-        el.textContent = d.message || d.error || '';
-        if (!d.error) document.getElementById('manualText').value = '';
+    function renderGroups(){
+      var t=(grpSearch.value||'').trim().toLowerCase();
+      var list=allGroups.filter(function(g){return !t||(g.group_name||'').toLowerCase().indexOf(t)!==-1||(g.default_developer||'').toLowerCase().indexOf(t)!==-1;});
+      grpList.innerHTML=list.map(function(g){
+        var areaOpts='<option value="">Area...</option>'+AREAS.map(function(a){return '<option'+(g.default_area===a?' selected':'')+'>'+esc(a)+'</option>';}).join('');
+        var actOpts='<option value="">Activity...</option>'+ACTS.map(function(a){return '<option'+(g.default_activity===a?' selected':'')+'>'+esc(a)+'</option>';}).join('');
+        return '<div class="offer" id="g_'+g.id+'"><div class="head" style="margin-bottom:4px"><b>'+esc(g.group_name)+'</b><span class="sub">'+(g.profile_learned?'Learned':'Pending')+'</span></div>'
+          +'<div class="ggrid">'
+            +'<input id="gd_'+g.id+'" placeholder="Developer" value="'+esc(g.default_developer||'')+'"/>'
+            +'<input id="gp_'+g.id+'" placeholder="Default Project" value="'+esc(g.default_project||'')+'"/>'
+            +'<select id="ga_'+g.id+'">'+areaOpts+'</select>'
+            +'<input id="gs_'+g.id+'" placeholder="Sub-area (R8, Downtown...)" value="'+esc(g.default_sub_area||'')+'"/>'
+            +'<select id="gt_'+g.id+'">'+actOpts+'</select>'
+            +'<input id="gm_'+g.id+'" placeholder="Google Maps URL" value="'+esc(g.maps_url||'')+'"/>'
+            +'<input id="gi_'+g.id+'" placeholder="WhatsApp Group Invite Link" value="'+esc(g.group_invite_url||'')+'"/>'
+          +'</div>'
+          +'<div class="foot" style="justify-content:flex-end"><button class="btn btn-p btn-sm" onclick="saveGroup('+g.id+',this)">Save &amp; Apply to Group Offers</button></div></div>';
+      }).join('')||'<div class="empty">No groups yet.</div>';
+    }
+    async function saveGroup(id, btn){
+      btn.disabled=true; btn.textContent='Saving...';
+      try{
+        await fetch('/api/groups/update',{method:'POST',headers:authHeaders(),body:JSON.stringify({
+          id:id,
+          default_developer:document.getElementById('gd_'+id).value,
+          default_project:document.getElementById('gp_'+id).value,
+          default_area:document.getElementById('ga_'+id).value,
+          default_sub_area:document.getElementById('gs_'+id).value,
+          default_activity:document.getElementById('gt_'+id).value,
+          maps_url:document.getElementById('gm_'+id).value,
+          group_invite_url:document.getElementById('gi_'+id).value,
+          applyToOffers:true
+        })});
+        btn.textContent='Saved'; setTimeout(function(){btn.textContent='Save & Apply to Group Offers';},1500);
         refreshStatus();
-      } finally {
-        btn.disabled = false; btn.textContent = 'Analyze & Save';
-      }
+      }finally{btn.disabled=false;}
     }
-
+    async function runEnrichLoop(){
+      fixBtn.disabled=true;
+      var totalG=0, totalO=0;
+      try{
+        for(var step=0;step<25;step++){
+          fixBtn.textContent='Fixing batch '+(step+1)+'...';
+          var r=await fetch('/api/enrich-batch',{method:'POST',headers:authHeaders()});
+          var d=await r.json();
+          if(d.error){fixLog.textContent='Stopped: '+d.error;break;}
+          totalG+=d.fixedGroups||0; totalO+=d.fixedOffers||0;
+          fixLog.textContent='Learned '+totalG+' groups, fixed '+totalO+' offers. Remaining: '+d.remainingGroups+' groups, '+d.remainingOffers+' offers.';
+          if((d.fixedGroups===0&&d.fixedOffers===0)||(d.remainingGroups===0&&d.remainingOffers===0)) break;
+        }
+        refreshStatus();
+      }finally{fixBtn.disabled=false;fixBtn.textContent='Auto-Fix All Now';}
+    }
+    function showAuth(msg){mainApp.style.display='none';authBox.style.display='block';authErr.textContent=msg||'';}
+    async function savePwd(){localStorage.setItem('broker_pwd',pwdInput.value.trim());await refreshStatus(true);}
     async function refreshStatus(fromLogin){
-      try {
-        var r = await fetch('/api/status', {headers:authHeaders()});
-        if (r.status === 401) { showAuth(fromLogin ? 'Invalid access password.' : ''); return; }
-        var d = await r.json();
-        document.getElementById('authBox').style.display = 'none';
-        document.getElementById('mainApp').style.display = 'block';
-        document.getElementById('oc').textContent = d.offersCount;
-        document.getElementById('gc').textContent = d.groupsCount;
-        document.getElementById('md').textContent = d.activeModel || '-';
-        allRecent = d.recent || [];
-        syncAreaFilter();
-        renderRecent();
-      } catch(e){}
+      var r=await fetch('/api/status',{headers:authHeaders()});
+      if(r.status===401){showAuth(fromLogin?'Invalid password':'');return;}
+      var d=await r.json();
+      authBox.style.display='none'; mainApp.style.display='block';
+      oc.textContent=d.offersCount; gc.textContent=d.groupsCount; md.textContent=d.activeModel||'-';
+      allRecent=d.recent||[]; allGroups=d.groups||[];
+      var cur=areaFilter.value, set={};
+      allRecent.forEach(function(o){if(o.area)set[o.area]=true;});
+      areaFilter.innerHTML='<option value="">All Areas</option>'+Object.keys(set).sort().map(function(a){return '<option'+(a===cur?' selected':'')+'>'+esc(a)+'</option>';}).join('');
+      renderRecent(); renderGroups();
     }
-
     async function searchOffers(){
-      var q = document.getElementById('q').value.trim();
-      if (!q) return;
-      var btn = document.getElementById('btn');
-      var errEl = document.getElementById('matchErr');
-      errEl.textContent = '';
-      btn.disabled = true; btn.textContent = 'Searching...';
-      try {
-        var r = await fetch('/api/match', {method:'POST', headers:authHeaders(), body:JSON.stringify({query:q})});
-        if (r.status === 401) return showAuth('Invalid access password.');
-        var d = await r.json();
-        if (d.error) { errEl.textContent = d.error; return; }
-
-        lastMatches = d.matches || [];
-        lastAdvice = d.advice || '';
-        document.getElementById('resBox').style.display = 'block';
-        document.getElementById('advice').textContent = lastAdvice || 'لا توجد عروض مطابقة حالياً في قاعدة البيانات — جرّب توسيع الميزانية أو المنطقة.';
-        document.getElementById('copyPitchBtn').style.display = lastAdvice ? 'inline-flex' : 'none';
-        document.getElementById('cards').innerHTML = lastMatches.length
-          ? lastMatches.map(function(m, idx){ return renderOfferCard(m, 'match', idx); }).join('')
-          : '<div class="empty">No exact or close matches in database yet.</div>';
-      } finally {
-        btn.disabled = false; btn.textContent = 'Find Matches';
-      }
+      var query=q.value.trim(); if(!query)return;
+      btn.disabled=true; btn.textContent='Searching...'; matchErr.textContent='';
+      try{
+        var r=await fetch('/api/match',{method:'POST',headers:authHeaders(),body:JSON.stringify({query:query})});
+        if(r.status===401)return showAuth('Invalid password');
+        var d=await r.json();
+        if(d.error){matchErr.textContent=d.error;return;}
+        lastMatches=d.matches||[]; lastAdvice=d.advice||'';
+        resBox.style.display='block';
+        advice.textContent=lastAdvice||'لا توجد عروض مطابقة حالياً.';
+        copyPitchBtn.style.display=lastAdvice?'inline-flex':'none';
+        cards.innerHTML=lastMatches.length?lastMatches.map(function(m,i){return renderOffer(m,true,i);}).join(''):'<div class="empty">No matches found.</div>';
+      }finally{btn.disabled=false;btn.textContent='Find Matches';}
     }
-
     refreshStatus();
-    setInterval(refreshStatus, 15000);
   </script>
 </body>
 </html>`);
