@@ -22,6 +22,7 @@ const VALID_AREAS = [
 
 const modelCooldownUntil = new Map();
 const deadModels = new Set();
+const noSearchModels = new Set();
 let lastUsedModel = MODEL_POOLS.text[0];
 let modelsDiscovered = false;
 
@@ -58,7 +59,7 @@ async function discoverModels() {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${GEMINI_KEY}`);
     if (!res.ok) return;
     const data = await res.json();
-    const excludeRe = /embedding|imagen|image|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|customtools|2\.0-flash|2\.5-flash/i;
+    const excludeRe = /embedding|imagen|image|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|customtools|transcribe|translate|med|shield|learnlm|gemma|2\.0-flash|2\.5-flash/i;
     const valid = (data.models || [])
       .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
       .map(m => String(m.name || '').replace(/^models\//, ''))
@@ -73,9 +74,9 @@ async function discoverModels() {
   } catch {}
 }
 
-function getLiveModels(tier = 'text') {
-  const pool = (MODEL_POOLS[tier] || MODEL_POOLS.text).filter(m => !deadModels.has(m));
-  const fallback = pool.length ? pool : ['gemini-helium'];
+function getLiveModels(tier = 'text', useSearch = false) {
+  const pool = (MODEL_POOLS[tier] || MODEL_POOLS.text).filter(m => !deadModels.has(m) && (!useSearch || !noSearchModels.has(m)));
+  const fallback = pool.length ? pool : (useSearch ? [] : ['gemini-helium']);
   const now = Date.now();
   return [
     ...fallback.filter(m => (modelCooldownUntil.get(m) || 0) <= now),
@@ -88,7 +89,7 @@ async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = f
   if (!modelsDiscovered) await discoverModels();
   let lastErr = null;
 
-  for (const model of getLiveModels(tier)) {
+  for (const model of getLiveModels(tier, useSearch)) {
     if (deadModels.has(model)) continue;
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_KEY}`;
     const generationConfig = { temperature };
@@ -109,7 +110,7 @@ async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = f
       lastErr = new Error(`Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 140)}`);
       if (res.status === 404 || /no longer available|not found|not supported/i.test(errText)) { deadModels.add(model); continue; }
       if (res.status === 429 || res.status === 503 || res.status === 500) { modelCooldownUntil.set(model, Date.now() + 45000); continue; }
-      if (res.status === 400 && useSearch) continue;
+      if (res.status === 400 && useSearch) { noSearchModels.add(model); continue; }
       throw lastErr;
     } catch (err) {
       lastErr = err;
@@ -134,24 +135,39 @@ async function getEmbedding(text) {
 }
 
 async function lookupEgyptRealEstate({ groupName = '', developerName = '', projectName = '', sampleText = '' }) {
-  const prompt = `ابحث في السوق العقاري المصري (باستخدام Google Search) وحدد البيانات الدقيقة:
-اسم الجروب: ${cleanBrokerName(groupName) || 'غير متوفر'}
-المطور: ${cleanBrokerName(developerName) || 'غير متوفر'}
-المشروع: ${cleanBrokerName(projectName) || 'غير متوفر'}
+  const cleanGrp = cleanBrokerName(groupName);
+  const cleanDev = cleanBrokerName(developerName);
+  const cleanPrj = cleanBrokerName(projectName);
+
+  const prompt = `أنت خبير في السوق العقاري المصري. حدد البيانات الدقيقة للكيان/المشروع ده:
+اسم الجروب: ${cleanGrp || 'غير متوفر'}
+المطور: ${cleanDev || 'غير متوفر'}
+المشروع: ${cleanPrj || 'غير متوفر'}
 مقتطف: ${(sampleText || '').slice(0, 300)}
 
 رد بـ JSON صافي فقط:
 {
-  "developer_name": "اسم المطور الرسمي بدون Green أو b.elmetr أو بالمتر",
-  "project_name": "اسم المشروع الرسمي أو null",
+  "developer_name": "اسم المطور الرسمي بدون أي اسم شركة بروكريدج زي Green أو b.elmetr أو بالمتر",
+  "project_name": "اسم المشروع الرسمي لو واضح أو null",
   "area": "واحدة فقط من: ${VALID_AREAS.join(' | ')}",
-  "sub_area": "الحي أو المنطقة الدقيقة (R8 / الداون تاون / المستثمرين / بيت الوطن...) أو null",
+  "sub_area": "الحي أو المنطقة الدقيقة (R8 / R7 / الداون تاون / المستثمرين / بيت الوطن / محور بن زايد...) أو null",
   "activity_type": "سكني | تجاري | إداري | طبي | فندقي | مختلط",
-  "maps_query": "جملة بحث دقيقة لفتح موقع المشروع على Google Maps بالإنجليزي"
+  "maps_query": "جملة بحث دقيقة لفتح موقع المشروع على Google Maps بالإنجليزي (مثلاً: Janora Residence Orbis New Administrative Capital Egypt)"
 }`;
-  const info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: true, tier: 'text' });
+
+  let info = null;
+  // 1) محاولة ببحث جوجل أولاً لو متاح
+  try {
+    info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: true, tier: 'heavy' });
+  } catch {}
+
+  // 2) Fallback تلقائي لمعرفة الموديل الداخلية لو أداة البحث مش مفعّلة أو عليها ضغط
+  if (!info || !Object.keys(info).length) {
+    info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: false, tier: 'text' });
+  }
+
   return {
-    developer_name: cleanBrokerName(info?.developer_name || developerName || groupName) || null,
+    developer_name: cleanBrokerName(info?.developer_name || cleanDev || cleanGrp) || null,
     project_name: (info?.project_name || '').trim() || null,
     area: VALID_AREAS.includes(info?.area) ? info.area : null,
     sub_area: (info?.sub_area || '').trim() || null,
@@ -217,7 +233,6 @@ app.get('/api/status', requireAuth, async (_req, res) => {
   }
 });
 
-// حفظ تعديل ملف الجروب يدوياً وتطبيقه فوراً على عروض الجروب ده
 app.post('/api/groups/update', requireAuth, async (req, res) => {
   try {
     const { id, default_developer, default_project, default_area, default_sub_area, default_activity, maps_url, group_invite_url, applyToOffers } = req.body || {};
@@ -262,28 +277,18 @@ app.post('/api/groups/update', requireAuth, async (req, res) => {
   }
 });
 
-// تصحيح وإثراء الجروبات والعروض القديمة تلقائياً باستخدام Google Search & Maps (دفعات آمنة لسرعة Vercel)
 app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
   try {
     let fixedGroups = 0;
     let fixedOffers = 0;
 
-    // 1) إزالة أي عروض فاضية (صور إنشاءات/مخططات)
-    await supabase.from('market_offers')
-      .delete()
-      .is('total_price_min', null)
-      .is('down_payment_min', null)
-      .is('down_payment_pct', null)
-      .is('installment_years_max', null)
-      .is('cash_discount_pct', null);
-
-    // 2) تعلم 4 جروبات غير متعلمة في الدفعة الواحدة
+    // 1) تعلم 3 جروبات في الدفعة عشان Vercel ميعملش Timeout
     const { data: unlearned } = await supabase
       .from('whatsapp_groups')
       .select('id, group_jid, group_name')
       .or('profile_learned.is.null,profile_learned.eq.false')
       .like('group_jid', '%@g.us')
-      .limit(4);
+      .limit(3);
 
     for (const g of unlearned || []) {
       const learned = await lookupEgyptRealEstate({ groupName: g.group_name });
@@ -299,53 +304,54 @@ app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
       await supabase.from('whatsapp_groups').update(upd).eq('id', g.id);
       fixedGroups++;
 
-      // تطبيق بيانات الجروب على العروض الناقصة التابعة له
-      const offerUpd = {};
+      const offerUpd = { group_name: g.group_name };
       if (upd.default_developer) offerUpd.developer_name = upd.default_developer;
       if (upd.default_area) {
         offerUpd.area = upd.default_area;
         offerUpd.location_details = [upd.default_area, upd.default_sub_area].filter(Boolean).join(' — ');
       }
       if (upd.maps_url) offerUpd.maps_url = upd.maps_url;
-      offerUpd.group_name = g.group_name;
+
       await supabase.from('market_offers').update(offerUpd).eq('group_id', g.id).eq('area', 'أخرى');
       if (upd.maps_url) {
         await supabase.from('market_offers').update({ maps_url: upd.maps_url, group_name: g.group_name }).eq('group_id', g.id).is('maps_url', null);
       }
     }
 
-    // 3) إثراء 4 عروض لسه area='أخرى' أو maps_url فاضي
-    const { data: needsFix } = await supabase
-      .from('market_offers')
-      .select('id, group_id, group_name, developer_name, project_name, area, activity_type, raw_excerpt, maps_url')
-      .eq('status', 'active')
-      .or('area.eq.أخرى,maps_url.is.null')
-      .limit(4);
+    // 2) لما الجروبات تخلص، نصلح باقي العروض اللي لسه من غير مابس أو منطقتها "أخرى" (3 في الدفعة)
+    if (!unlearned || !unlearned.length) {
+      const { data: needsFix } = await supabase
+        .from('market_offers')
+        .select('id, group_id, group_name, developer_name, project_name, area, activity_type, raw_excerpt, maps_url')
+        .eq('status', 'active')
+        .or('area.eq.أخرى,maps_url.is.null')
+        .limit(3);
 
-    for (const o of needsFix || []) {
-      const cleanDev = cleanBrokerName(o.developer_name);
-      const cleanProj = cleanBrokerName(o.project_name);
-      const loc = await lookupEgyptRealEstate({
-        developerName: cleanDev,
-        projectName: cleanProj !== 'غير محدد' ? cleanProj : '',
-        groupName: o.group_name || '',
-        sampleText: o.raw_excerpt || ''
-      });
-      const newArea = (o.area && o.area !== 'أخرى') ? o.area : (loc.area || 'أخرى');
-      const newDev = loc.developer_name || cleanDev || o.developer_name;
-      const newProj = (cleanProj && cleanProj !== 'غير محدد') ? cleanProj : (loc.project_name || o.project_name);
-      const newMaps = o.maps_url || loc.maps_url || buildMapsUrl(`${newProj} ${newDev} ${newArea !== 'أخرى' ? newArea : ''} Egypt`);
-      const locDet = [newArea !== 'أخرى' ? newArea : null, loc.sub_area].filter(Boolean).join(' — ') || null;
+      for (const o of needsFix || []) {
+        const cleanDev = cleanBrokerName(o.developer_name);
+        const cleanProj = cleanBrokerName(o.project_name);
+        const loc = await lookupEgyptRealEstate({
+          developerName: cleanDev,
+          projectName: cleanProj !== 'غير محدد' ? cleanProj : '',
+          groupName: o.group_name || '',
+          sampleText: o.raw_excerpt || ''
+        });
+        const newArea = (o.area && o.area !== 'أخرى') ? o.area : (loc.area || 'أخرى');
+        const newDev = loc.developer_name || cleanDev || o.developer_name;
+        const newProj = (cleanProj && cleanProj !== 'غير محدد') ? cleanProj : (loc.project_name || o.project_name);
+        const newMaps = o.maps_url || loc.maps_url || buildMapsUrl(`${newProj !== 'غير محدد' ? newProj : ''} ${newDev} ${newArea !== 'أخرى' ? newArea : ''} Egypt`);
+        const locDet = [newArea !== 'أخرى' ? newArea : null, loc.sub_area].filter(Boolean).join(' — ') || null;
 
-      await supabase.from('market_offers').update({
-        developer_name: newDev,
-        project_name: newProj,
-        area: newArea,
-        location_details: locDet,
-        maps_url: newMaps,
-        activity_type: (o.activity_type === 'مختلط' && loc.activity_type) ? loc.activity_type : o.activity_type
-      }).eq('id', o.id);
-      fixedOffers++;
+        await supabase.from('market_offers').update({
+          developer_name: newDev,
+          project_name: newProj,
+          area: newArea,
+          location_details: locDet,
+          maps_url: newMaps,
+          activity_type: (o.activity_type === 'مختلط' && loc.activity_type) ? loc.activity_type : o.activity_type
+        }).eq('id', o.id);
+        fixedOffers++;
+      }
     }
 
     const [{ count: remGroups }, { count: remOffers }] = await Promise.all([
@@ -353,7 +359,7 @@ app.post('/api/enrich-batch', requireAuth, async (_req, res) => {
       supabase.from('market_offers').select('*', { count: 'exact', head: true }).eq('status', 'active').or('area.eq.أخرى,maps_url.is.null')
     ]);
 
-    res.json({ fixedGroups, fixedOffers, remainingGroups: remGroups || 0, remainingOffers: remOffers || 0 });
+    res.json({ fixedGroups, fixedOffers, remainingGroups: remGroups || 0, remainingOffers: remOffers || 0, model: lastUsedModel });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -390,7 +396,6 @@ app.post('/api/match', requireAuth, async (req, res) => {
     });
     if (error) throw error;
 
-    // دمج تفاصيل اللوكيشن وجوجل مابس واسم الجروب والرسالة الأصلية
     let matches = rawMatches || [];
     const ids = matches.map(m => m.id).filter(Boolean);
     if (ids.length) {
@@ -558,9 +563,12 @@ app.get('/', (_req, res) => {
           <div class="head">
             <div>
               <h2 class="title">Auto-Fix Old Offers &amp; Learn Groups</h2>
-              <div class="sub">Uses Google Search + Maps to clean "&amp; Green / b.elmetr", replace "أخرى", and add Maps pins.</div>
+              <div class="sub">Cleans "&amp; Green / b.elmetr", fixes "أخرى", and adds Google Maps pins for all groups &amp; offers.</div>
             </div>
-            <button class="btn btn-p" id="fixBtn" onclick="runEnrichLoop()">Auto-Fix All Now</button>
+            <div class="row">
+              <button class="btn btn-p" id="fixBtn" onclick="runEnrichLoop()">Auto-Fix All Now</button>
+              <button class="btn btn-g" id="stopBtn" style="display:none" onclick="stopFix=true">Stop</button>
+            </div>
           </div>
           <div id="fixLog" class="sub" style="color:#34d399"></div>
         </div>
@@ -574,7 +582,7 @@ app.get('/', (_req, res) => {
     </div>
   </div>
   <script>
-    var allRecent=[], allGroups=[], lastMatches=[], lastAdvice='';
+    var allRecent=[], allGroups=[], lastMatches=[], lastAdvice='', stopFix=false;
     var AREAS = ${JSON.stringify(VALID_AREAS)};
     var ACTS = ['سكني','تجاري','إداري','طبي','فندقي','مختلط'];
 
@@ -612,8 +620,7 @@ app.get('/', (_req, res) => {
     function getSearchSnippet(o){
       var raw=(o.raw_excerpt||'').replace(/\\s+/g,' ').trim();
       if(!raw) return (o.project_name||'')+' '+(o.developer_name||'');
-      var words=raw.split(' ').filter(function(w){return w.length>2;}).slice(0,6);
-      return words.join(' ');
+      return raw.split(' ').filter(function(w){return w.length>2;}).slice(0,6).join(' ');
     }
     function buildClientCopy(o){
       var lines=[];
@@ -704,20 +711,24 @@ app.get('/', (_req, res) => {
       }finally{btn.disabled=false;}
     }
     async function runEnrichLoop(){
+      stopFix=false;
       fixBtn.disabled=true;
+      stopBtn.style.display='inline-flex';
       var totalG=0, totalO=0;
       try{
-        for(var step=0;step<25;step++){
-          fixBtn.textContent='Fixing batch '+(step+1)+'...';
+        for(var step=0;step<80;step++){
+          if(stopFix){fixLog.textContent+=' (Paused)';break;}
+          fixBtn.textContent='Batch '+(step+1)+'...';
           var r=await fetch('/api/enrich-batch',{method:'POST',headers:authHeaders()});
           var d=await r.json();
-          if(d.error){fixLog.textContent='Stopped: '+d.error;break;}
+          if(d.error){fixLog.style.color='#f87171';fixLog.textContent='Stopped: '+d.error;break;}
+          fixLog.style.color='#34d399';
           totalG+=d.fixedGroups||0; totalO+=d.fixedOffers||0;
-          fixLog.textContent='Learned '+totalG+' groups, fixed '+totalO+' offers. Remaining: '+d.remainingGroups+' groups, '+d.remainingOffers+' offers.';
+          fixLog.textContent='['+(d.model||'-')+'] Learned '+totalG+' groups, fixed '+totalO+' offers | Remaining: '+d.remainingGroups+' groups, '+d.remainingOffers+' offers.';
           if((d.fixedGroups===0&&d.fixedOffers===0)||(d.remainingGroups===0&&d.remainingOffers===0)) break;
         }
         refreshStatus();
-      }finally{fixBtn.disabled=false;fixBtn.textContent='Auto-Fix All Now';}
+      }finally{fixBtn.disabled=false;fixBtn.textContent='Auto-Fix All Now';stopBtn.style.display='none';}
     }
     function showAuth(msg){mainApp.style.display='none';authBox.style.display='block';authErr.textContent=msg||'';}
     async function savePwd(){localStorage.setItem('broker_pwd',pwdInput.value.trim());await refreshStatus(true);}
