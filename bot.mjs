@@ -36,6 +36,7 @@ const MODEL_POOLS = {
 
 const modelCooldownUntil = new Map();
 const deadModels = new Set();
+const noSearchModels = new Set();
 let lastUsedModel = MODEL_POOLS.text[0];
 let modelsDiscovered = false;
 
@@ -71,11 +72,11 @@ function cleanBrokerName(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
   s = s.replace(/^(خاص|private)\s*:\s*/i, '');
-  s = s.replace(/\s*[&+x\/|–-]\s*(b\.?\s*e?l?m?e?t?r|balmetr|بالمتر|green|جرين|brokers?|sales|team|group|جروب|real\s*estate\s*brokers?).*$/i, '');
-  s = s.replace(/^(b\.?\s*e?l?m?e?t?r|balmetr|بالمتر|green|جرين)\s*[&+x\/|–-]\s*/i, '');
-  s = s.replace(/\s*(بالمتر|b\.?\s*e?l?metr|balmetr)\s*/ig, ' ');
-  s = s.replace(/\s{2,}/g, ' ').replace(/^[\s&+x\/|–-]+|[\s&+x\/|–-]+$/g, '').trim();
-  return s;
+  s = s.replace(/\s*[&+x\/|–-]\s*(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr|بالمتر|green|جرين|brokers?|sales|team|group|جروب).*$/i, '');
+  s = s.replace(/^(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr|بالمتر|green|جرين)\s*[&+x\/|–-]\s*/i, '');
+  s = s.replace(/\b(b\.?\s*[ae]?l?m[ae]?t[ae]?r|balmetr|belmetr)\b/ig, '');
+  s = s.replace(/(بالمتر)/g, '');
+  return s.replace(/\s{2,}/g, ' ').replace(/^[\s&+x\/|–-]+|[\s&+x\/|–-]+$/g, '').trim();
 }
 
 function buildMapsUrl(query) {
@@ -221,14 +222,14 @@ function extractXlsxText(buf) {
   return out.join('\n').trim();
 }
 
-// ---------- Auto-Discover Active Gemini Models (No Image-Gen Models) ----------
+// ---------- Auto-Discover Active Gemini Models (Excludes transcribe/image/etc.) ----------
 async function discoverModels() {
   if (modelsDiscovered) return;
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${GEMINI_KEY}`);
     if (!res.ok) return;
     const data = await res.json();
-    const excludeRe = /embedding|imagen|image|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|customtools|2\.0-flash|2\.5-flash/i;
+    const excludeRe = /embedding|imagen|image|veo|tts|audio|live|aqa|robotics|computer-use|deep-research|customtools|transcribe|translate|med|shield|learnlm|gemma|2\.0-flash|2\.5-flash/i;
 
     const valid = (data.models || [])
       .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
@@ -261,10 +262,12 @@ async function discoverModels() {
   } catch {}
 }
 
-// ---------- Gemini Smart Router (With Google Search Grounding Support) ----------
-function getLiveModels(tier = 'text') {
-  const pool = (MODEL_POOLS[tier] || MODEL_POOLS.text).filter(m => !deadModels.has(m));
-  const fallback = pool.length ? pool : ['gemini-helium'];
+// ---------- Gemini Smart Router ----------
+function getLiveModels(tier = 'text', useSearch = false) {
+  const pool = (MODEL_POOLS[tier] || MODEL_POOLS.text).filter(
+    m => !deadModels.has(m) && (!useSearch || !noSearchModels.has(m))
+  );
+  const fallback = pool.length ? pool : (useSearch ? [] : ['gemini-helium']);
   const now = Date.now();
   const ready = fallback.filter(m => (modelCooldownUntil.get(m) || 0) <= now);
   const cooling = fallback
@@ -278,7 +281,7 @@ async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = f
   let lastErr = null;
 
   for (let pass = 0; pass < 2; pass++) {
-    const { ready, cooling } = getLiveModels(tier);
+    const { ready, cooling } = getLiveModels(tier, useSearch);
     let candidates = ready;
 
     if (!candidates.length && cooling.length) {
@@ -318,8 +321,9 @@ async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = f
         const errText = await res.text();
         lastErr = new Error(`Gemini (${model}) HTTP ${res.status}: ${errText.slice(0, 140)}`);
 
-        if (res.status === 404 || /no longer available|not found|not supported/i.test(errText)) {
+        if (res.status === 404 || /no longer available|not found|not supported|developer instruction|system instruction/i.test(errText)) {
           deadModels.add(model);
+          console.log(`🚫 Disabled incompatible model: ${model}`);
           continue;
         }
         if (res.status === 429 || res.status === 503 || res.status === 500) {
@@ -327,7 +331,7 @@ async function callGemini({ systemPrompt, parts, jsonMode = false, useSearch = f
           continue;
         }
         if (res.status === 400 && useSearch) {
-          // لو موديل مش بيدعم google_search نجرّب اللي بعده
+          noSearchModels.add(model);
           continue;
         }
         throw lastErr;
@@ -361,17 +365,18 @@ async function getEmbedding(text) {
   }
 }
 
-// ---------- AI Group & Project Memory (With Google Search + Google Maps) ----------
+// ---------- AI Group & Project Memory ----------
 async function lookupEgyptRealEstate({ groupName = '', developerName = '', projectName = '', sampleText = '' }) {
   const cleanGroup = cleanBrokerName(groupName);
   const cleanDev = cleanBrokerName(developerName);
-  const cacheKey = `${cleanDev}|${projectName}|${cleanGroup}`.toLowerCase();
+  const cleanPrj = cleanBrokerName(projectName);
+  const cacheKey = `${cleanDev}|${cleanPrj}|${cleanGroup}`.toLowerCase();
   if (projectLocCache.has(cacheKey)) return projectLocCache.get(cacheKey);
 
-  const prompt = `ابحث في السوق العقاري المصري (باستخدام Google Search) وحدد البيانات الدقيقة للكيان/المشروع ده:
+  const prompt = `أنت خبير في السوق العقاري المصري. حدد البيانات الدقيقة للكيان/المشروع ده:
 اسم الجروب بعد التنظيف: ${cleanGroup || 'غير متوفر'}
 المطور المحتمل: ${cleanDev || 'غير متوفر'}
-المشروع المحتمل: ${projectName || 'غير متوفر'}
+المشروع المحتمل: ${cleanPrj || 'غير متوفر'}
 مقتطف من الرسالة: ${(sampleText || '').slice(0, 350)}
 
 رد بـ JSON صافي فقط بدون أي شرح أو كلام قبله أو بعده:
@@ -385,16 +390,16 @@ async function lookupEgyptRealEstate({ groupName = '', developerName = '', proje
 }`;
 
   try {
-    const info = await callGemini({
-      parts: [{ text: prompt }],
-      jsonMode: true,
-      useSearch: true,
-      tier: 'text',
-      temperature: 0.1
-    });
+    let info = null;
+    try {
+      info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: true, tier: 'heavy', temperature: 0.1 });
+    } catch {}
+    if (!info || !Object.keys(info).length) {
+      info = await callGemini({ parts: [{ text: prompt }], jsonMode: true, useSearch: false, tier: 'text', temperature: 0.1 });
+    }
     const result = {
       developer_name: cleanBrokerName(info?.developer_name || cleanDev || cleanGroup) || null,
-      project_name: (info?.project_name || '').trim() || null,
+      project_name: cleanBrokerName(info?.project_name) || null,
       area: VALID_AREAS.includes(info?.area) ? info.area : null,
       sub_area: (info?.sub_area || '').trim() || null,
       activity_type: (info?.activity_type || '').trim() || null,
@@ -444,7 +449,6 @@ async function ensureSourceInDB(sock, jid, fallbackName, sampleText = '') {
     }
   }
 
-  // لو الجروب لسه متعلمش ملفه التعريفي (المطور / المنطقة / النشاط / جوجل مابس)، يتعلمه مرة واحدة ويحفظه للأبد
   if (jid.endsWith('@g.us') && cached.id && !cached.profile_learned && sourceName !== jid) {
     const cleanName = cleanBrokerName(sourceName);
     if (cleanName.length >= 2) {
@@ -634,7 +638,6 @@ async function processJob(job) {
   let activity = (parsed.activity_type && parsed.activity_type !== 'مختلط') ? parsed.activity_type : (source.default_activity || parsed.activity_type || 'مختلط');
   let mapsUrl = source.maps_url || null;
 
-  // لو المشروع محدد بس المنطقة لسه "أخرى" أو مفيش لينك جوجل مابس، نعمل بحث جوجل تلقائي عن المشروع
   if (projectName !== 'غير محدد' && (area === 'أخرى' || !mapsUrl || !subArea)) {
     const loc = await lookupEgyptRealEstate({ developerName, projectName, groupName: source.group_name, sampleText: text });
     if (loc) {
@@ -661,7 +664,6 @@ async function processJob(job) {
     await supabase.from('market_offers').update({ status: 'superseded' }).eq('status', 'active').ilike('project_name', projectName).eq('activity_type', activity).lt('source_updated_at', oneHourBeforeMsg);
   }
 
-  // فلتر صارم بالكود: ممنوع حفظ أي عرض مفيهوش ولا سعر ولا مقدم ولا تقسيط ولا خصم كاش
   const rawOffers = Array.isArray(parsed.offers) ? parsed.offers.slice(0, 12) : [];
   const validOffers = rawOffers.filter(item =>
     Number(item?.total_price_min) > 0 ||
@@ -672,7 +674,7 @@ async function processJob(job) {
   );
 
   if (!validOffers.length) {
-    return { saved: 0, note: 'Rejected: no pricing or payment plan found (e.g. floor plan / site photo).' };
+    return { saved: 0, note: 'Rejected: no pricing or payment plan found.' };
   }
 
   const locationDetails = [area !== 'أخرى' ? area : null, subArea].filter(Boolean).join(' — ') || null;
